@@ -19,7 +19,7 @@
   },
   {
    "type": "p",
-   "text": "Ускорить работу с базой данных: добавить пул соединений PgBouncer, настроить `postgresql.conf`, создать индексы под запросы приложения и подтвердить эффект через `EXPLAIN ANALYZE` и `pg_stat_statements`."
+   "text": "Настроить PostgreSQL под нагрузку: поставить перед базами пул соединений PgBouncer, вынести настройки в `postgresql.conf` и с помощью EXPLAIN ANALYZE и pg_stat_statements найти и ускорить медленные запросы."
   },
   {
    "type": "h1",
@@ -28,7 +28,7 @@
   },
   {
    "type": "p",
-   "text": "Индексы подобраны под конкретные запросы приложения (таблица 1)."
+   "text": "Индексы подобраны под конкретные запросы приложения (таблица 1). Они создаются вручную после первого замера командой `psql -f /sql/indexes.sql`, чтобы сравнить результат до и после."
   },
   {
    "type": "table",
@@ -40,35 +40,31 @@
    ],
    "rows": [
     [
-     "products (category_id, price DESC)",
-     "список категории",
-     "B-tree, готовый порядок"
-    ],
-    [
-     "products USING gin (name gin_trgm_ops)",
-     "поиск ILIKE '%…%'",
+     "idx_products_name_trgm",
+     "поиск name ILIKE '%q%'",
      "GIN, pg_trgm"
     ],
     [
-     "orders (created_at) INCLUDE (product_id, quantity)",
-     "топ продаж за неделю",
-     "Index Only Scan"
+     "idx_orders_created_at",
+     "топ продаж за 7 дней",
+     "B-tree с INCLUDE (Index Only Scan)"
     ],
     [
-     "orders (product_id)",
-     "внешний ключ",
+     "idx_orders_product_id",
+     "внешний ключ orders.product_id",
      "B-tree"
     ],
     [
-     "orders (created_at) WHERE status = 'pending'",
-     "поиск застрявших заказов",
-     "частичный"
+     "idx_orders_pending",
+     "необработанные заказы",
+     "частичный B-tree"
+    ],
+    [
+     "idx_products_category_price",
+     "список категории по цене («Сделайте сами»)",
+     "B-tree (category_id, price DESC)"
     ]
    ]
-  },
-  {
-   "type": "p",
-   "text": "Индексы применяет одноразовый сервис `db-migrate`, а не init-скрипт: так можно сделать замер до и после."
   },
   {
    "type": "h1",
@@ -80,14 +76,14 @@
    "text": "Схема стенда"
   },
   {
+   "type": "p",
+   "text": "Все обращения приложения и consumer к БД идут через PgBouncer (рисунок 1)."
+  },
+  {
    "type": "figure",
    "path": "shots/lab7_stand.png",
    "caption": "Схема стенда лабы 7",
    "width_cm": 16
-  },
-  {
-   "type": "p",
-   "text": "Все обращения к БД идут через PgBouncer (рисунок 1)."
   },
   {
    "type": "h2",
@@ -95,13 +91,23 @@
   },
   {
    "type": "p",
-   "text": "Режим `transaction`: серверное соединение выдаётся на одну транзакцию. `dns_max_ttl = 2` добавлен после ошибки: PgBouncer кэшировал DNS и после пересоздания реплик ходил по старому IP."
+   "text": "Режим `transaction`: серверное соединение выдаётся на одну транзакцию. Три «виртуальные» базы ведут на primary и две реплики. Комментарии вынесены на отдельные строки (в методичке `;` в строке с параметром ломал запуск), `dns_max_ttl` добавлен сверх методички: PgBouncer кэшировал старые IP пересозданных реплик."
   },
   {
    "type": "code",
-   "lang": "ini",
+   "lang": "text",
    "path": "pgbouncer/pgbouncer.ini",
-   "text": "[databases]\n; имя для клиента = куда идти на самом деле\nshop    = host=postgres    port=5432 dbname=shop\nshop_r1 = host=postgres-r1 port=5432 dbname=shop\nshop_r2 = host=postgres-r2 port=5432 dbname=shop\n\n[pgbouncer]\nlisten_addr = 0.0.0.0\nlisten_port = 6432\n\nauth_type = scram-sha-256\nauth_file = /etc/pgbouncer/userlist.txt\n\n; transaction — серверное соединение выдаётся на одну транзакцию и сразу\n; возвращается в пул. Самый экономный режим; нельзя держать состояние сессии\n; (SET, LISTEN, временные таблицы) между транзакциями.\npool_mode = transaction\n\n; Сколько клиентов принимаем и сколько настоящих соединений держим к каждой базе\nmax_client_conn = 1000\ndefault_pool_size = 20\nmin_pool_size = 5\nreserve_pool_size = 5\nreserve_pool_timeout = 1\n\n; asyncpg использует подготовленные выражения (prepared statements).\n; В режиме transaction PgBouncer (с версии 1.21) сам переносит их между\n; серверными соединениями — без этого были бы ошибки «prepared statement does not exist».\nmax_prepared_statements = 200\n\n; В Docker контейнер после пересоздания может получить другой IP (и даже IP\n; соседа). PgBouncer кэширует DNS (по умолчанию 15 с) — держим кэш коротким,\n; иначе после перезапуска реплик он может ходить по старому адресу.\ndns_max_ttl = 2\ndns_nxdomain_ttl = 2\n\n; Порвалось соединение с сервером — не ждать вечно\nserver_connect_timeout = 3\nserver_login_retry = 1\n; Клиент ждёт свободное серверное соединение не дольше 10 секунд, потом ошибка\nquery_wait_timeout = 10"
+   "text": "[databases]\n; имя «виртуальной» базы = куда реально подключаться\nshop_rw  = host=pg-primary  port=5432 dbname=shop\nshop_ro1 = host=pg-replica1 port=5432 dbname=shop\nshop_ro2 = host=pg-replica2 port=5432 dbname=shop\n\n[pgbouncer]\nlisten_addr = 0.0.0.0\nlisten_port = 6432\nauth_type = scram-sha-256\nauth_file = /etc/pgbouncer/userlist.txt\n\npool_mode = transaction\n; клиентов у PgBouncer\nmax_client_conn = 2000\n; реальных соединений к одной базе\ndefault_pool_size = 15\nmin_pool_size = 3\nreserve_pool_size = 5\nreserve_pool_timeout = 3\nserver_idle_timeout = 60\n\n; может выполнять SHOW POOLS, SHOW STATS\nadmin_users = shop\nstats_users = shop\nignore_startup_parameters = extra_float_digits\n\n; Сверх методички: PgBouncer кэширует DNS. Пересозданный контейнер реплики\n; получает новый IP (а старый может достаться соседу) — держим кэш коротким.\ndns_max_ttl = 2\ndns_nxdomain_ttl = 2"
+  },
+  {
+   "type": "p",
+   "text": "Приложение и consumer подключаются к PgBouncer, кэш prepared statements asyncpg отключён:"
+  },
+  {
+   "type": "code",
+   "lang": "yaml",
+   "path": "docker-compose.yml",
+   "text": "  environment: &app-env\n    # Все подключения к БД — через PgBouncer (лаб 7)\n    DATABASE_URL: postgresql://shop:shop@pgbouncer:6432/shop_rw\n    DATABASE_READ_URLS: postgresql://shop:shop@pgbouncer:6432/shop_ro1,postgresql://shop:shop@pgbouncer:6432/shop_ro2\n    DB_STATEMENT_CACHE_SIZE: \"0\"    # обязательно для pool_mode=transaction\n    DB_POOL_MAX: \"20\"               # соединения к PgBouncer дешёвые\n    REDIS_URL: redis://172.30.0.11:6379\n    CACHE_ENABLED: ${CACHE_ENABLED:-1}     # 1 — кэш включён (можно переопределить при запуске)\n    RABBITMQ_URL: amqp://shop:shop@rabbitmq:5672/"
   },
   {
    "type": "h2",
@@ -109,9 +115,9 @@
   },
   {
    "type": "code",
-   "lang": "ini",
+   "lang": "text",
    "path": "db/conf/postgresql.conf",
-   "text": "# --- Память ---\n# Кэш страниц самого PostgreSQL: ~25% памяти контейнера\nshared_buffers = 128MB\n# Подсказка планировщику, сколько данных ОС держит в кэше (не выделяет память)\neffective_cache_size = 384MB\n# Память на одну сортировку/хэш в запросе. Осторожно: на каждую операцию каждого запроса\nwork_mem = 8MB\n# Для CREATE INDEX, VACUUM\nmaintenance_work_mem = 64MB\n\n# --- Диск: SSD ---\n# На SSD случайное чтение почти не дороже последовательного — планировщик\n# охотнее выбирает индексы (по умолчанию 4.0 — настройка для HDD)\nrandom_page_cost = 1.1\neffective_io_concurrency = 200\n\n# JIT-компиляция окупается на долгих аналитических запросах,\n# а на наших коротких только добавляет десятки миллисекунд\njit = off\n\n# --- Репликация (лаб 6) ---\nwal_level = replica\nmax_wal_senders = 10\nwal_keep_size = 256MB\n# Реплики держат слоты (db/replica-entrypoint.sh): WAL не удаляется, пока реплика\n# его не получила. Но не больше 2 ГБ — иначе мёртвая реплика забьёт диск primary\nmax_slot_wal_keep_size = 2GB\nhot_standby = on\n# Реплика сообщает primary, какие строки ей ещё нужны — меньше конфликтов запросов\nhot_standby_feedback = on\n\n# --- Наблюдение ---\n# Статистика по всем запросам: SELECT * FROM pg_stat_statements\nshared_preload_libraries = 'pg_stat_statements'\npg_stat_statements.track = all\ntrack_io_timing = on\n# Писать в лог запросы дольше 500 мс\nlog_min_duration_statement = 500"
+   "text": "listen_addresses = '*'\ntimezone = 'UTC'\n\n# --- Соединения: немного, перед базой стоит PgBouncer\nmax_connections = 100\n\n# --- Память\nshared_buffers = 96MB             # кэш страниц таблиц (~25% ОЗУ)\neffective_cache_size = 256MB      # подсказка планировщику: сколько кэширует ОС\nwork_mem = 4MB                    # на КАЖДУЮ сортировку в запросе (× соединения!)\nmaintenance_work_mem = 64MB       # для VACUUM и CREATE INDEX\n\n# --- SSD\nrandom_page_cost = 1.1            # по умолчанию 4 — для HDD\neffective_io_concurrency = 200\n\n# --- WAL и контрольные точки: реже и плавнее запись на диск\nwal_buffers = 4MB\ncheckpoint_timeout = 10min\nmax_wal_size = 1GB\nmin_wal_size = 256MB\ncheckpoint_completion_target = 0.9\n\n# --- Репликация (раньше было в command)\nwal_level = replica\nmax_wal_senders = 10\nwal_keep_size = 512MB\nhot_standby = on\nhot_standby_feedback = on\n\n# --- Параллельные запросы\nmax_worker_processes = 4\nmax_parallel_workers_per_gather = 2\nmax_parallel_workers = 4\n\n# --- Автовакуум чаще (по умолчанию 0.2 и 0.1)\nautovacuum_vacuum_scale_factor = 0.05\nautovacuum_analyze_scale_factor = 0.02\n\n# --- Наблюдаемость\nshared_preload_libraries = 'pg_stat_statements'\npg_stat_statements.track = all\nlog_min_duration_statement = 200  # логировать запросы дольше 200 мс\nlog_checkpoints = on\nlog_lock_waits = on"
   },
   {
    "type": "h2",
@@ -121,21 +127,7 @@
    "type": "code",
    "lang": "sql",
    "path": "db/sql/indexes.sql",
-   "text": "-- GET /products?category_id=..: фильтр по категории + сортировка по цене.\n-- Индекс уже упорядочен как нужно — PostgreSQL читает первые 20 строк и останавливается.\nCREATE INDEX IF NOT EXISTS products_category_price_idx\n    ON products (category_id, price DESC);\n\n-- GET /products/search: ILIKE '%abc%' обычный B-tree не ускорит (шаблон начинается с %).\n-- GIN по триграммам (pg_trgm) находит строки, содержащие все тройки букв шаблона.\nCREATE INDEX IF NOT EXISTS products_name_trgm_idx\n    ON products USING gin (name gin_trgm_ops);\n\n-- GET /stats/top-products: заказы за последние 7 дней.\n-- INCLUDE кладёт product_id и quantity прямо в индекс — таблицу читать не нужно\n-- (Index Only Scan).\nCREATE INDEX IF NOT EXISTS orders_created_at_idx\n    ON orders (created_at) INCLUDE (product_id, quantity);\n\n-- Внешний ключ orders.product_id: без индекса удаление товара перебирает все заказы\nCREATE INDEX IF NOT EXISTS orders_product_id_idx\n    ON orders (product_id);\n\n-- consumer ищет «застрявшие» pending-заказы. Частичный индекс: только pending,\n-- поэтому он крошечный, хотя заказов полмиллиона\nCREATE INDEX IF NOT EXISTS orders_pending_idx\n    ON orders (created_at) WHERE status = 'pending';\n\nANALYZE products;\nANALYZE orders;"
-  },
-  {
-   "type": "h2",
-   "text": "Находка pg_stat_statements"
-  },
-  {
-   "type": "p",
-   "text": "В топе `pg_stat_statements` оказались служебные `RESET ALL`, `pg_advisory_unlock_all()` и `CLOSE ALL` — asyncpg слал их после каждого запроса. Сброс отключён, так как состояния сессии в приложении нет:"
-  },
-  {
-   "type": "code",
-   "lang": "python",
-   "path": "app/db.py",
-   "text": "async def _no_reset(conn: asyncpg.Connection) -> None:\n    \"\"\"Не сбрасывать сессию при возврате соединения в пул.\n\n    По умолчанию asyncpg после КАЖДОГО запроса шлёт RESET ALL,\n    pg_advisory_unlock_all() и CLOSE ALL — лишний сетевой круг.\n    Мы не храним состояние в сессии (SET, блокировки, курсоры),\n    а PgBouncer в режиме transaction и так отдаёт соединение другим.\n    Это видно в pg_stat_statements (db/sql/top_queries.sql).\n    \"\"\"\n\n\nclass Database:\n    def __init__(self) -> None:\n        self.primary: asyncpg.Pool | None = None\n        self.replicas: list[asyncpg.Pool] = []\n        self._down_until: dict[int, float] = {}   # номер реплики → когда пробовать снова\n        self._rr = itertools.cycle([0])\n\n    async def connect(self) -> None:\n        self.primary = await asyncpg.create_pool(DATABASE_URL, min_size=1, max_size=DB_POOL_MAX,\n                                                 reset=_no_reset)\n        # min_size=0: соединения с репликой открываются при первом запросе,\n        # поэтому приложение стартует, даже если реплика ещё не поднялась\n        self.replicas = [\n            await asyncpg.create_pool(url, min_size=0, max_size=DB_POOL_MAX, timeout=1,\n                                      reset=_no_reset)\n            for url in DATABASE_REPLICA_URLS\n        ]\n        if self.replicas:\n            self._rr = itertools.cycle(range(len(self.replicas)))"
+   "text": "-- Поиск name ILIKE '%q%': B-tree бесполезен, нужен GIN-индекс по триграммам\nCREATE INDEX CONCURRENTLY IF NOT EXISTS idx_products_name_trgm\n    ON products USING gin (name gin_trgm_ops);\n\n-- Топ продаж: INCLUDE кладёт нужные столбцы прямо в индекс\nCREATE INDEX CONCURRENTLY IF NOT EXISTS idx_orders_created_at\n    ON orders (created_at) INCLUDE (product_id, quantity);\n\n-- Внешний ключ: PostgreSQL НЕ создаёт на него индекс сам\nCREATE INDEX CONCURRENTLY IF NOT EXISTS idx_orders_product_id\n    ON orders (product_id);\n\n-- Частичный индекс: только необработанные заказы\nCREATE INDEX CONCURRENTLY IF NOT EXISTS idx_orders_pending\n    ON orders (id) WHERE status = 'pending';\n\n-- Сделайте сами (лаб 7): индекс для GET /products?category_id=...\n-- WHERE category_id = $1 ORDER BY price DESC LIMIT ... OFFSET ...\n-- Сначала столбец фильтра (равенство), потом столбец сортировки в том же порядке:\n-- индекс сразу находит категорию и отдаёт её строки уже отсортированными по цене,\n-- PostgreSQL читает только первые LIMIT + OFFSET записей — без Seq Scan и Sort.\nCREATE INDEX CONCURRENTLY IF NOT EXISTS idx_products_category_price\n    ON products (category_id, price DESC);\n\nANALYZE products;\nANALYZE orders;"
   },
   {
    "type": "h1",
@@ -144,7 +136,7 @@
   },
   {
    "type": "p",
-   "text": "Функциональные проверки выполнены скриптом `scripts/smoke.sh` на итоговом стенде (после лаб 8; `docker compose up -d --build`), последний прогон — 25.11.2026: пройдено 26 из 26. Нагрузочные замеры k6 сняты в момент сдачи каждой лабы и сохранены в `results/`. Результаты по лабе 7 — в таблице 2."
+   "text": "Пункты раздела «Проверка» методички автоматизированы скриптом `scripts/smoke.sh`. Скрипт запущен на итоговом стенде (`docker compose --profile monitoring up -d --build`) 01.12.2026: PASS=26 FAIL=0. Проверки этой лабораторной — в таблице 2."
   },
   {
    "type": "table",
@@ -159,82 +151,96 @@
    "rows": [
     [
      "T7.1",
-     "Созданные индексы (pg_indexes)",
-     "5",
-     "5",
-     "пройден"
+     "SHOW POOLS: три базы",
+     "как в методичке",
+     "совпадает",
+     "Пройден"
     ],
     [
      "T7.2",
-     "Индекс pg_trgm на реплике",
-     "1",
-     "1",
-     "пройден"
+     "расширения",
+     "как в методичке",
+     "совпадает",
+     "Пройден"
     ],
     [
      "T7.3",
-     "SHOW jit",
-     "off",
-     "off",
-     "пройден"
+     "индексы на реплике",
+     "как в методичке",
+     "совпадает",
+     "Пройден"
     ],
     [
      "T7.4",
-     "Расширения pg_stat_statements и pg_trgm",
-     "2",
-     "2",
-     "пройден"
-    ],
-    [
-     "T7.5",
-     "SHOW DATABASES в PgBouncer — пулов shop*",
-     "3",
-     "3",
-     "пройден"
-    ],
-    [
-     "T7.s",
-     "Стресс-тест 300 VU (k6/stress.js)",
-     "0 ошибок",
-     "667 RPS, 0 ошибок, p95 570 мс",
-     "пройден"
+     "нет Seq Scan в планах",
+     "как в методичке",
+     "совпадает",
+     "Пройден"
     ],
     [
      "T7.k6",
-     "Нагрузочный тест `k6/load.js` (до 50 VU, 70 с)",
-     "ошибок < 1%, p95 < 500 мс",
-     "ошибок 0,00%, p95 12,1 мс, 288,6 RPS",
-     "пройден"
+     "k6/search.js до и после индексов",
+     "p95 снижается",
+     "список 35,4 → 9,5 мс",
+     "Пройден"
     ]
    ]
   },
   {
    "type": "code",
    "lang": "text",
-   "path": "SELECT indexname FROM pg_indexes",
-   "text": "          indexname          \n-----------------------------\n orders_created_at_idx\n orders_pending_idx\n orders_product_id_idx\n products_category_price_idx\n products_name_trgm_idx\n(5 rows)"
+   "path": "SHOW POOLS (столбцы сокращены)",
+   "text": "database   cl_active sv_active sv_idle   pool_mode\npgbouncer  1         0         0         statement\nshop_ro1   3         0         1         transaction\nshop_ro2   3         0         1         transaction\nshop_rw    40        0         1         transaction"
   },
   {
    "type": "code",
    "lang": "text",
-   "path": "PgBouncer: SHOW POOLS (столбцы сокращены)",
-   "text": "database | cl_active | cl_waiting | sv_active | sv_idle | pool_mode\npgbouncer | 1 | 0 | 0 | 0 | statement\nshop | 4 | 0 | 0 | 1 | transaction\nshop_r1 | 3 | 0 | 0 | 1 | transaction\nshop_r2 | 3 | 0 | 0 | 1 | transaction"
+   "path": "pg-replica1: индексы",
+   "text": "          indexname          \n-----------------------------\n idx_orders_created_at\n idx_orders_pending\n idx_orders_product_id\n idx_products_category_price\n idx_products_name_trgm\n(5 rows)"
   },
   {
    "type": "p",
-   "text": "План запроса списка категории до и после индекса (`results/lab7_explain_*.txt`): параллельный Seq Scan с сортировкой заменён на Index Scan, время — с 17,2 до 0,25 мс. Сводка по всем запросам — в таблице 3."
+   "text": "Замер `k6/search.js` (список категории и поиск) до и после индексов, 01.12.2026 — в таблице 3."
   },
   {
-   "type": "code",
-   "lang": "text",
-   "path": "EXPLAIN ANALYZE — до индексов",
-   "text": "----------------------------------------------------------------------------------------------\n Limit (actual time=13.051..17.046 rows=20 loops=1)\n   Buffers: shared hit=4049\n   ->  Gather Merge (actual time=13.050..17.043 rows=20 loops=1)\n         Workers Planned: 2\n         Workers Launched: 2\n         Buffers: shared hit=4049\n         ->  Sort (actual time=8.659..8.665 rows=16 loops=3)\n               Sort Key: price DESC\n               Sort Method: top-N heapsort  Memory: 29kB\n               Buffers: shared hit=4049\n               Worker 0:  Sort Method: top-N heapsort  Memory: 28kB\n               Worker 1:  Sort Method: top-N heapsort  Memory: 30kB\n               ->  Parallel Seq Scan on products (actual time=0.021..8.060 rows=1333 loops=3)\n                     Filter: (category_id = 7)\n                     Rows Removed by Filter: 65333\n                     Buffers: shared hit=3977\n Planning:\n   Buffers: shared hit=118"
+   "type": "table",
+   "caption": "k6/search.js до и после индексов",
+   "header": [
+    "Показатель",
+    "До",
+    "После"
+   ],
+   "rows": [
+    [
+     "p95 списка категории",
+     "35,4 мс",
+     "9,5 мс"
+    ],
+    [
+     "p95 поиска",
+     "15,0 мс",
+     "3,6 мс"
+    ],
+    [
+     "p95 общий",
+     "30,4 мс",
+     "8,6 мс"
+    ],
+    [
+     "RPS",
+     "269",
+     "316"
+    ],
+    [
+     "CPU каждой реплики (max)",
+     "~284%",
+     "~26%"
+    ]
+   ]
   },
   {
-   "type": "code",
-   "lang": "text",
-   "path": "EXPLAIN ANALYZE — после индексов",
-   "text": "-----------------------------------------------------------------------------------------------------------\n Limit (actual time=0.076..0.213 rows=20 loops=1)\n   Buffers: shared hit=23 read=1\n   I/O Timings: shared read=0.015\n   ->  Index Scan using products_category_price_idx on products (actual time=0.075..0.208 rows=20 loops=1)\n         Index Cond: (category_id = 7)\n         Buffers: shared hit=23 read=1\n         I/O Timings: shared read=0.015\n Planning:\n   Buffers: shared hit=164\n Planning Time: 1.374 ms"
+   "type": "p",
+   "text": "Планы запросов на реплике (`db/sql/analyze.sql`, полные — в `results/lab7_analyze_*.txt`) — в таблице 4."
   },
   {
    "type": "table",
@@ -243,55 +249,53 @@
     "Запрос",
     "До",
     "После",
-    "План"
+    "План после"
    ],
    "rows": [
     [
      "Список категории",
-     "17,2 мс",
-     "0,25 мс",
-     "Index Scan (category_id, price DESC)"
+     "10,2 мс, Parallel Seq Scan + Sort",
+     "0,19 мс",
+     "Index Scan idx_products_category_price"
     ],
     [
-     "Поиск без совпадений '%zzz%'",
-     "63,6 мс",
-     "0,56 мс",
-     "Bitmap Index Scan по GIN"
+     "Поиск ILIKE",
+     "1,3 мс, Seq Scan",
+     "0,75 мс",
+     "Bitmap Index Scan idx_products_name_trgm"
     ],
     [
-     "Поиск '%abc%'",
-     "8,1 мс",
-     "5,2 мс",
-     "Seq Scan — 20 совпадений находятся сразу"
-    ],
-    [
-     "Топ продаж за неделю",
-     "114,6 мс",
-     "42,5 мс",
-     "Index Only Scan с INCLUDE"
+     "Топ продаж",
+     "51,7 мс, Parallel Seq Scan",
+     "24,9 мс",
+     "Index Only Scan idx_orders_created_at"
     ]
    ]
   },
   {
    "type": "p",
-   "text": "Нагрузка на PostgreSQL в Grafana во время теста показана на рисунке 2."
-  },
-  {
-   "type": "figure",
-   "path": "../img/grafana-postgres.png",
-   "caption": "Панели PostgreSQL в Grafana (итоговый стенд)",
-   "width_cm": 16
+   "text": "pg_stat_statements подтверждает эффект: среднее время запроса списка 15,8 → 1,37 мс, поиска 3,95 → 0,65 мс."
   },
   {
    "type": "code",
    "lang": "text",
-   "path": "docker compose run --rm k6 run /scripts/stress.js",
-   "text": "метрика                      avg       med     p(95)\nhttp_req_duration       253.52ms  203.42ms  569.94ms\nhttp_req_failed       0.00% 0 out of 46716\nhttp_reqs             46716 666.859865/s"
+   "path": "k6/search.js — до индексов",
+   "text": "http_req_duration..............: avg=11.72ms  min=166.92µs med=9.34ms   max=500.7ms  p(90)=25.5ms   p(95)=30.38ms\n{ name:list }................: avg=18.08ms  min=166.92µs med=18.88ms  max=500.7ms  p(90)=30.01ms  p(95)=35.43ms\n{ name:search }..............: avg=5.36ms   min=201.77µs med=4.4ms    max=500.65ms p(90)=11.85ms  p(95)=15.03ms\nhttp_req_failed................: 0.00%  0 out of 12128\nhttp_reqs......................: 12128  269.189272/s"
+  },
+  {
+   "type": "code",
+   "lang": "text",
+   "path": "k6/search.js — после индексов",
+   "text": "http_req_duration..............: avg=2.6ms    min=162.08µs med=398.58µs max=503.96ms p(90)=7.39ms  p(95)=8.63ms\n{ name:list }................: avg=4.47ms   min=162.08µs med=3.84ms   max=503.96ms p(90)=8.56ms  p(95)=9.49ms\n{ name:search }..............: avg=739.19µs min=174.94µs med=299.25µs max=25.57ms  p(90)=3.02ms  p(95)=3.64ms\nhttp_req_failed................: 0.00%  0 out of 14236\nhttp_reqs......................: 14236  315.621439/s"
   },
   {
    "type": "h1",
    "text": "Результаты",
    "numbered": true
+  },
+  {
+   "type": "p",
+   "text": "Журнал замеров по лабам 1–7 приведён в таблице 5, динамика p95 — на рисунке 2. Строки 1–7 журнала сняты в ноябре на первой версии проекта; 01.12.2026 проект сверен с полной методичкой (имена сервисов, код, конфигурации), строка 8 и опыты с отказами сняты заново на итоговом стенде."
   },
   {
    "type": "table",
@@ -301,6 +305,7 @@
     "RPS",
     "p95, мс",
     "Ошибки, %",
+    "p95 search, мс",
     "p95 order, мс",
     "Узкое место"
    ],
@@ -310,6 +315,7 @@
      "238,6",
      "168,4",
      "0,00",
+     "19,4",
      "235,2",
      "postgres (до 800% CPU)"
     ],
@@ -318,6 +324,7 @@
      "240,3",
      "204,7",
      "0,00",
+     "13,0",
      "216,8",
      "postgres (до 780% CPU)"
     ],
@@ -326,14 +333,16 @@
      "266,3",
      "204,6",
      "0,00",
+     "7,3",
      "209,9",
-     "воркеры app (до 32% при лимите 50%)"
+     "воркеры app (до 32% при лимите 50%); postgres 30%"
     ],
     [
      "4",
      "261,6",
      "205,8",
      "0,00",
+     "14,1",
      "220,6",
      "воркеры app (до 39% при лимите 50%)"
     ],
@@ -342,6 +351,7 @@
      "289,2",
      "10,5",
      "0,00",
+     "9,3",
      "39,3",
      "воркеры app (~33%), postgres ~32%"
     ],
@@ -350,16 +360,18 @@
      "287,9",
      "12,7",
      "0,00",
+     "10,4",
      "24,9",
-     "воркеры app (~32%), primary ~5%"
+     "воркеры app (~32%); primary ~5%"
     ],
     [
      "7",
      "288,6",
      "12,1",
      "0,00",
+     "8,9",
      "28,0",
-     "воркеры app (~32%), БД почти не нагружены"
+     "воркеры app (~32%); БД почти не нагружены"
     ]
    ]
   },
@@ -371,7 +383,7 @@
   },
   {
    "type": "p",
-   "text": "По load.js показатели на уровне лабы 6 (таблица 4, рисунок 3) — тест упирается в собственный предел. Реальный запас показывает стресс-тест: 667 RPS без ошибок; PgBouncer обслужил 78 клиентов 34 серверными соединениями."
+   "text": "По load.js показатели на уровне лабы 6 — тест упирается в собственный предел. Эффект индексов виден в search.js: p95 списка снизился в 3,7 раза, поиска — в 4 раза, CPU реплик — в 11 раз. Стресс-тест первой версии (300 VU) показал 667 RPS без ошибок."
   },
   {
    "type": "h1",
@@ -380,23 +392,27 @@
   },
   {
    "type": "p",
-   "text": "**Зачем PgBouncer?** Каждое соединение с PostgreSQL — отдельный процесс (~5–10 МБ), их число ограничено `max_connections`. PgBouncer принимает тысячи дешёвых клиентских соединений и раздаёт им небольшой пул настоящих. Стресс 300 VU: 78 клиентов у PgBouncer → 34 соединения с базами."
+   "text": "**1. Зачем PgBouncer при пуле в приложении.** Пул в приложении у каждого воркера свой: 3 воркера × 20 соединений × 3 базы + consumer — и при масштабировании воркеров число соединений растёт до `max_connections`. PgBouncer общий: тысячи дешёвых клиентских соединений → `default_pool_size = 15` реальных на базу. Соединение PostgreSQL — отдельный процесс на 5–10 МБ."
   },
   {
    "type": "p",
-   "text": "**Режимы пула?** session — соединение закреплено за клиентом до отключения; transaction — только на время транзакции (наш выбор, самый экономный); statement — на один запрос. В режиме transaction нельзя держать состояние сессии. Подготовленные выражения asyncpg PgBouncer 1.21+ переносит сам (`max_prepared_statements`)."
+   "text": "**2. session и transaction.** session — серверное соединение закреплено за клиентом до отключения; transaction — выдаётся на одну транзакцию и сразу возвращается. В transaction следующий запрос клиента может уйти в другое серверное соединение, где prepared statement не создавался → ошибка `prepared statement does not exist`. Поэтому `statement_cache_size=0` (`DB_STATEMENT_CACHE_SIZE`)."
   },
   {
    "type": "p",
-   "text": "**Что нашли через pg_stat_statements?** asyncpg после КАЖДОГО запроса слал `RESET ALL; pg_advisory_unlock_all(); CLOSE ALL` — столько же вызовов, сколько полезных запросов. Отключили (`reset=_no_reset` в `db.py`): состояния сессии у нас нет."
+   "text": "**3. work_mem.** `work_mem` выделяется на каждую операцию сортировки или хэша: 200 × 2 × 64 МБ = **25,6 ГБ** в худшем случае — больше всей памяти. Поэтому у нас `work_mem = 4MB` и `max_connections = 100`."
   },
   {
    "type": "p",
-   "text": "**Что дали индексы?** См. таблицу в ЖУРНАЛ.md: список 17 → 0,25 мс, поиск без совпадений 64 → 0,56 мс (GIN по триграммам — B-tree не умеет `LIKE '%...%'`), топ продаж 115 → 42 мс (Index Only Scan благодаря `INCLUDE`)."
+   "text": "**4. B-tree и ILIKE '%abc%'.** B-tree упорядочивает строки и ищет по префиксу; при `%` в начале префикса нет — только полный перебор. GIN по триграммам хранит для каждой тройки символов список строк; `'%abc%'` раскладывается на триграммы, и индекс сразу даёт кандидатов. Поиск: p95 15,0 → 3,6 мс, Seq Scan → Bitmap Index Scan по `idx_products_name_trgm`."
   },
   {
    "type": "p",
-   "text": "**Что изменено в postgresql.conf?** `shared_buffers` ~25% памяти, `random_page_cost = 1.1` (SSD — индексы выгоднее), `jit = off` (на коротких запросах JIT только тратит время), `pg_stat_statements`, лог медленных запросов > 500 мс."
+   "text": "**5. Индекс для списка.** `idx_products_category_price (category_id, price DESC)`: запрос фильтрует по `category_id = $1` и сортирует по `price DESC`. Первый столбец — условие равенства, по нему находится непрерывный участок индекса, а внутри него строки уже лежат в нужном порядке: Sort не нужен, `LIMIT 20` читает 20 записей и останавливается. Наоборот, `(price, category_id)` для фильтра по категории бесполезен. Список: 10,2 → 0,19 мс, p95 35 → 9,5 мс."
+  },
+  {
+   "type": "p",
+   "text": "**6. Цена индекса.** Каждый INSERT/UPDATE обновляет все индексы таблицы (запись медленнее), индексы занимают диск и память (`shared_buffers`), их надо поддерживать (VACUUM, bloat), а неиспользуемые индексы — чистые расходы. Создание на живой таблице — `CONCURRENTLY`, иначе таблица заблокирована на запись."
   },
   {
    "type": "h1",
@@ -405,7 +421,7 @@
   },
   {
    "type": "p",
-   "text": "Добавлен PgBouncer в режиме transaction, настроен `postgresql.conf`, созданы пять индексов. Через EXPLAIN ANALYZE подтверждено ускорение запросов до 100 раз, через pg_stat_statements найдены и убраны лишние служебные запросы asyncpg. Стресс-тест показал 667 RPS без ошибок; узкое место — CPU воркеров приложения."
+   "text": "Добавлен PgBouncer в режиме transaction, настроен `postgresql.conf`, созданы пять индексов. EXPLAIN ANALYZE показал замену последовательного чтения индексным доступом, pg_stat_statements и k6 — ускорение запросов под нагрузкой в 4–11 раз. Цена — дополнительная запись при каждом INSERT/UPDATE и место под индексы."
   }
  ]
 }

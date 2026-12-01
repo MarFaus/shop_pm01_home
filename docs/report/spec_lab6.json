@@ -19,7 +19,7 @@
   },
   {
    "type": "p",
-   "text": "Добавить две реплики PostgreSQL с потоковой репликацией и разделить нагрузку: запись и чтение свежих данных — на primary, чтение каталога — на реплики."
+   "text": "Запустить две копии базы (read-реплики) с потоковой репликацией и направить на них чтение каталога; главный сервер (primary) занимается записью."
   },
   {
    "type": "h1",
@@ -40,29 +40,29 @@
    ],
    "rows": [
     [
+     "GET /products/{id}, /products, /products/search",
+     "реплики по кругу",
+     "чтение каталога, отставание допустимо"
+    ],
+    [
+     "GET /stats/top-products",
+     "реплики",
+     "тяжёлая агрегация уходит с primary"
+    ],
+    [
      "POST /orders",
      "primary",
-     "запись возможна только на primary"
+     "запись"
     ],
     [
      "GET /orders/{id}",
      "primary",
-     "read-your-writes: заказ виден сразу"
+     "read-your-writes: заказ только что создан"
     ],
     [
-     "GET /products/{id} при промахе кэша",
+     "consumer: UPDATE orders",
      "primary",
-     "иначе в кэш попадёт старый остаток"
-    ],
-    [
-     "Список, поиск, топ продаж",
-     "реплики по кругу",
-     "отставание на доли секунды допустимо"
-    ],
-    [
-     "Реплика недоступна",
-     "другая реплика / primary",
-     "пропуск реплики на 10 с"
+     "запись"
     ]
    ]
   },
@@ -76,14 +76,14 @@
    "text": "Схема стенда"
   },
   {
+   "type": "p",
+   "text": "Реплики `pg-replica1` и `pg-replica2` получают журнал WAL от `pg-primary` (рисунок 1)."
+  },
+  {
    "type": "figure",
    "path": "shots/lab6_stand.png",
    "caption": "Схема стенда лабы 6",
    "width_cm": 16
-  },
-  {
-   "type": "p",
-   "text": "Реплики `postgres-r1` и `postgres-r2` получают журнал WAL от primary (рисунок 1)."
   },
   {
    "type": "h2",
@@ -97,7 +97,11 @@
    "type": "code",
    "lang": "bash",
    "path": "db/init/02_replication.sh",
-   "text": "#!/bin/sh\n# Подготовка primary к потоковой репликации.\n# Выполняется ОДИН раз — при первом запуске пустой базы (после 01_schema.sql).\nset -e\n\n# Отдельный пользователь только для репликации\npsql -v ON_ERROR_STOP=1 -U \"$POSTGRES_USER\" -d \"$POSTGRES_DB\" <<SQL\nCREATE ROLE replicator WITH REPLICATION LOGIN PASSWORD '${REPLICATION_PASSWORD:-replicator}';\nSQL\n\n# Разрешаем репликам подключаться для репликации (с паролем).\n# Обычное правило \"host all all all\" на репликацию не распространяется.\necho \"host replication replicator all scram-sha-256\" >> \"$PGDATA/pg_hba.conf\""
+   "text": "#!/bin/sh\n# Создаёт пользователя для репликации и разрешает ему подключаться\nset -e\n\npsql -v ON_ERROR_STOP=1 --username \"$POSTGRES_USER\" --dbname \"$POSTGRES_DB\" <<-EOSQL\n    CREATE ROLE ${REPLICATION_USER} WITH REPLICATION LOGIN PASSWORD '${REPLICATION_PASSWORD}';\nEOSQL\n\n# Строка \"host all all all\" НЕ покрывает репликацию — нужна отдельная запись\necho \"host replication ${REPLICATION_USER} all scram-sha-256\" >> \"$PGDATA/pg_hba.conf\""
+  },
+  {
+   "type": "p",
+   "text": "Параметры репликации вынесены в `postgresql.conf` (лаба 7): `wal_level = replica`, `max_wal_senders = 10`, `wal_keep_size = 512MB` — запас WAL для реплики, которая временно отстала."
   },
   {
    "type": "h2",
@@ -105,13 +109,23 @@
   },
   {
    "type": "p",
-   "text": "Пустая реплика копирует базу через `pg_basebackup` и создаёт слот репликации: primary хранит WAL, пока реплика его не получила (не больше `max_slot_wal_keep_size` = 2 ГБ)."
+   "text": "Пустая реплика копирует базу через `pg_basebackup`; ключ `-R` создаёт `standby.signal` и строку подключения к primary, после чего PostgreSQL стартует в режиме hot standby:"
   },
   {
    "type": "code",
    "lang": "bash",
    "path": "db/replica-entrypoint.sh",
-   "text": "if [ ! -s \"$PGDATA/PG_VERSION\" ]; then\n  echo \"Реплика пустая — копирую базу с $PRIMARY_HOST...\"\n  until pg_isready -h \"$PRIMARY_HOST\" -U \"$POSTGRES_USER\" -d \"$POSTGRES_DB\"; do\n    sleep 2\n  done\n  mkdir -p \"$PGDATA\"\n  chown postgres:postgres \"$PGDATA\"\n  chmod 700 \"$PGDATA\"\n  # Слот репликации: primary хранит WAL, пока реплика его не получит, даже если\n  # она долго лежала. Слот от прошлой жизни (том реплики пересоздали) удаляем.\n  PGPASSWORD=\"$POSTGRES_PASSWORD\" psql -h \"$PRIMARY_HOST\" -U \"$POSTGRES_USER\" -d \"$POSTGRES_DB\" -tAc \\\n    \"SELECT pg_drop_replication_slot(slot_name) FROM pg_replication_slots WHERE slot_name = '$SLOT_NAME'\"\n  # -X stream  — вместе с файлами передать WAL, накопившийся за время копирования\n  # -R         — записать primary_conninfo, имя слота и standby.signal: «ты реплика»\n  # -C -S      — создать слот и сразу им пользоваться\n  # --checkpoint=fast — не ждать планового checkpoint на primary\n  su-exec postgres env PGPASSWORD=\"$REPLICATION_PASSWORD\" \\\n    pg_basebackup -h \"$PRIMARY_HOST\" -U replicator -D \"$PGDATA\" \\\n                  -X stream -R -C -S \"$SLOT_NAME\" --checkpoint=fast\n  echo \"Копирование завершено\"\nfi\n\n# Запускаем сервер от пользователя postgres с аргументами из command:\nexec su-exec postgres postgres \"$@\""
+   "text": "#!/bin/sh\nset -e\n\n# Первый запуск (каталог данных пуст) — копируем базу с primary\nif [ ! -s \"$PGDATA/PG_VERSION\" ]; then\n  echo \"[replica] жду primary...\"\n  until pg_isready -h \"$PRIMARY_HOST\" -p 5432 -U \"$REPLICATION_USER\" >/dev/null 2>&1; do\n    sleep 2\n  done\n\n  echo \"[replica] pg_basebackup...\"\n  rm -rf \"${PGDATA:?}\"/*\n  PGPASSWORD=\"$REPLICATION_PASSWORD\" pg_basebackup \\\n    -h \"$PRIMARY_HOST\" -p 5432 -U \"$REPLICATION_USER\" \\\n    -D \"$PGDATA\" -Fp -Xs -P -R\n  chmod 700 \"$PGDATA\"\nfi\n\necho \"[replica] запуск в режиме hot standby\"\nexec postgres \"$@\""
+  },
+  {
+   "type": "p",
+   "text": "Вторая реплика («Сделайте сами») копирует настройки первой через YAML-якорь, но том данных у неё свой:"
+  },
+  {
+   "type": "code",
+   "lang": "yaml",
+   "path": "docker-compose.yml",
+   "text": "  pg-replica1: &pg-replica\n    image: postgres:16-alpine\n    user: postgres\n    environment:\n      PGDATA: /var/lib/postgresql/data\n      PRIMARY_HOST: pg-primary\n      REPLICATION_USER: replicator\n      REPLICATION_PASSWORD: replpass\n    entrypoint: [\"/bin/sh\", \"/replica-entrypoint.sh\"]\n    command: [\"-c\", \"config_file=/etc/postgresql/postgresql.conf\"]\n    volumes:\n      - pg-replica1-data:/var/lib/postgresql/data\n      - ./db/replica-entrypoint.sh:/replica-entrypoint.sh:ro\n      - ./db/conf/postgresql.conf:/etc/postgresql/postgresql.conf:ro\n      - ./db/sql:/sql:ro\n    depends_on:\n      pg-primary:\n        condition: service_healthy\n    shm_size: 256m\n    mem_limit: 384m\n    healthcheck:\n      test: [\"CMD-SHELL\", \"pg_isready -h 127.0.0.1 -U shop -d shop\"]\n      interval: 5s\n      timeout: 3s\n      retries: 30\n      start_period: 60s\n    networks: [backend]\n\n  # Сделайте сами (лаб 6): вторая реплика копирует настройки первой,\n  # но том данных у неё СВОЙ — иначе две реплики писали бы в один каталог\n  pg-replica2:\n    <<: *pg-replica\n    volumes:\n      - pg-replica2-data:/var/lib/postgresql/data\n      - ./db/replica-entrypoint.sh:/replica-entrypoint.sh:ro\n      - ./db/conf/postgresql.conf:/etc/postgresql/postgresql.conf:ro\n      - ./db/sql:/sql:ro"
   },
   {
    "type": "h2",
@@ -119,13 +133,23 @@
   },
   {
    "type": "p",
-   "text": "Модуль `db.py` держит пул primary и пулы реплик. Чтение идёт на следующую живую реплику; при ошибке соединения или таймауте 1 с — на primary:"
+   "text": "Модуль `db.py` держит пул primary (`db.write`) и пулы реплик; `db.read` возвращает следующую реплику по кругу:"
   },
   {
    "type": "code",
    "lang": "python",
    "path": "app/db.py",
-   "text": "    def _next_replica(self) -> int | None:\n        \"\"\"Следующая живая реплика по кругу или None.\"\"\"\n        now = time.monotonic()\n        for _ in range(len(self.replicas)):\n            i = next(self._rr)\n            if self._down_until.get(i, 0) <= now:\n                return i\n        return None\n\n    async def _read(self, method: str, query: str, *args):\n        i = self._next_replica()\n        if i is not None:\n            try:\n                return await getattr(self.replicas[i], method)(query, *args,\n                                                               timeout=REPLICA_TIMEOUT_SEC)\n            except Exception as exc:  # noqa: BLE001\n                if not is_connection_error(exc):\n                    raise\n                log.warning(\"реплика %d недоступна (%r) — читаю с primary\", i, exc)\n                self._down_until[i] = time.monotonic() + REPLICA_RETRY_SEC\n        return await getattr(self.primary, method)(query, *args)\n\n    # Чтение с реплики (данные могут отставать на доли секунды)\n    async def fetch_ro(self, query: str, *args):\n        return await self._read(\"fetch\", query, *args)\n\n    async def fetchrow_ro(self, query: str, *args):\n        return await self._read(\"fetchrow\", query, *args)"
+   "text": "\"\"\"Пул записи (primary) и пулы чтения (реплики).\"\"\"\nimport itertools\nimport os\n\nimport asyncpg\n\nWRITE_URL = os.getenv(\"DATABASE_URL\", \"postgresql://shop:shop@pg-primary:5432/shop\")\n# Список реплик через запятую; если не задан — читаем с primary\nREAD_URLS = [u.strip() for u in os.getenv(\"DATABASE_READ_URLS\", WRITE_URL).split(\",\") if u.strip()]\nPOOL_MAX = int(os.getenv(\"DB_POOL_MAX\", \"10\"))\n# Понадобится в лабораторной 7 (PgBouncer)\nSTATEMENT_CACHE = int(os.getenv(\"DB_STATEMENT_CACHE_SIZE\", \"100\"))\n\n\nclass Database:\n    async def connect(self):\n        self.write = await self._pool(WRITE_URL)\n        self.reads = [await self._pool(u) for u in READ_URLS]\n        self._rr = itertools.cycle(self.reads)   # по кругу\n\n    async def _pool(self, url):\n        return await asyncpg.create_pool(\n            url, min_size=1, max_size=POOL_MAX, statement_cache_size=STATEMENT_CACHE,\n        )\n\n    @property\n    def read(self):\n        \"\"\"Следующая реплика по кругу.\"\"\"\n        return next(self._rr)\n\n    async def close(self):\n        await self.write.close()\n        for p in self.reads:\n            await p.close()"
+  },
+  {
+   "type": "p",
+   "text": "Заказ по номеру читается с primary (read-your-writes):"
+  },
+  {
+   "type": "code",
+   "lang": "python",
+   "path": "app/main.py",
+   "text": "# Сделайте сами (лаб 1): заказ по номеру. Образец — get_product.\n@app.get(\"/orders/{order_id}\")\nasync def get_order(order_id: int):\n    # Заказ читаем с primary: пользователь только что его создал,\n    # а на реплике его может ещё не быть (read-your-writes)\n    row = await app.state.db.write.fetchrow(\n        \"\"\"SELECT id, product_id, quantity, total, status, created_at, processed_at\n           FROM orders\n           WHERE id = $1\"\"\",\n        order_id,\n    )\n    if row is None:\n        raise HTTPException(404, \"Заказ не найден\")\n    return dict(row)"
   },
   {
    "type": "h1",
@@ -134,7 +158,7 @@
   },
   {
    "type": "p",
-   "text": "Функциональные проверки выполнены скриптом `scripts/smoke.sh` на итоговом стенде (после лаб 8; `docker compose up -d --build`), последний прогон — 25.11.2026: пройдено 26 из 26. Нагрузочные замеры k6 сняты в момент сдачи каждой лабы и сохранены в `results/`. Результаты по лабе 6 — в таблице 2."
+   "text": "Пункты раздела «Проверка» методички автоматизированы скриптом `scripts/smoke.sh`. Скрипт запущен на итоговом стенде (`docker compose --profile monitoring up -d --build`) 01.12.2026: PASS=26 FAIL=0. Проверки этой лабораторной — в таблице 2."
   },
   {
    "type": "table",
@@ -149,99 +173,74 @@
    "rows": [
     [
      "T6.1",
-     "pg_stat_replication — реплик в состоянии streaming",
-     "2",
-     "2",
-     "пройден"
+     "две реплики streaming",
+     "как в методичке",
+     "совпадает",
+     "Пройден"
     ],
     [
      "T6.2",
-     "pg_replication_slots — активность слотов",
-     "replica1:true,replica2:true",
-     "replica1:true,replica2:true",
-     "пройден"
+     "реплика read-only",
+     "как в методичке",
+     "совпадает",
+     "Пройден"
     ],
     [
      "T6.3",
-     "pg_is_in_recovery() на реплике",
-     "t",
-     "t",
-     "пройден"
-    ],
-    [
-     "T6.4",
-     "GET /health — поле replicas",
-     "[True, True]",
-     "[True, True]",
-     "пройден"
-    ],
-    [
-     "T6.w",
-     "INSERT на реплике",
-     "ошибка read-only",
-     "cannot execute INSERT…",
-     "пройден"
+     "в коде нет db.fetch без .read/.write",
+     "как в методичке",
+     "совпадает",
+     "Пройден"
     ],
     [
      "T6.f",
-     "docker compose stop postgres-r1 под нагрузкой",
-     "0 ошибок",
-     "0 ошибок из 19 569",
-     "пройден"
-    ],
-    [
-     "T6.k6",
-     "Нагрузочный тест `k6/load.js` (до 50 VU, 70 с)",
-     "ошибок < 1%, p95 < 500 мс",
-     "ошибок 0,00%, p95 12,7 мс, 287,9 RPS",
-     "пройден"
+     "docker compose stop pg-replica2 под нагрузкой",
+     "чтение уходит на другую реплику",
+     "8,8% ошибок (1 767 из 20 082)",
+     "Ожидаемо: db.py без обхода"
     ]
    ]
   },
   {
    "type": "code",
-   "lang": "text",
-   "path": "SELECT … FROM pg_stat_replication (primary)",
-   "text": " client_addr | application_name |   state   | sync_state |   replay_lag    \n-------------+------------------+-----------+------------+-----------------\n 172.18.0.15 | walreceiver      | streaming | async      | 00:00:00.00152\n 172.18.0.18 | walreceiver      | streaming | async      | 00:00:00.002168\n(2 rows)"
+   "lang": "json",
+   "path": "GET /admin/replication (pg_stat_replication на primary)",
+   "text": "[\n    {\n        \"client_addr\": \"172.30.1.7/32\",\n        \"state\": \"streaming\",\n        \"sync_state\": \"async\",\n        \"lag_bytes\": 0,\n        \"replay_lag\": \"00:00:00.006715\"\n    },\n    {\n        \"client_addr\": \"172.30.1.8/32\",\n        \"state\": \"streaming\",\n        \"sync_state\": \"async\",\n        \"lag_bytes\": 0,\n        \"replay_lag\": \"00:00:00.004333\"\n    }\n]"
   },
   {
    "type": "code",
    "lang": "text",
-   "path": "SELECT … FROM pg_replication_slots",
-   "text": " slot_name | active | wal_status \n-----------+--------+------------\n replica1  | t      | reserved\n replica2  | t      | reserved\n(2 rows)"
-  },
-  {
-   "type": "code",
-   "lang": "text",
-   "path": "postgres-r1: pg_is_in_recovery(); INSERT",
-   "text": " pg_is_in_recovery \n-------------------\n t\n(1 row)\n\nERROR:  cannot execute INSERT in a read-only transaction"
-  },
-  {
-   "type": "code",
-   "lang": "text",
-   "path": "GET /health",
-   "text": "{\"status\":\"ok\",\"instance\":\"app3\",\"cache\":true,\"replicas\":[true,true]}"
+   "path": "pg-replica1: pg_is_in_recovery(); DELETE",
+   "text": " pg_is_in_recovery \n-------------------\n t\n(1 row)\n\nERROR:  cannot execute DELETE in a read-only transaction"
   },
   {
    "type": "p",
-   "text": "Опыт с отказом (`results/lab6_failover_k6.txt`): остановка `postgres-r1` под нагрузкой, через 20 с запуск. Чтение переключилось на r2 и primary без ошибок:"
+   "text": "Опыт с отказом (`results/lab6_failover_k6.txt`, 01.12.2026): остановка `pg-replica2` под нагрузкой, через 20 с — запуск. `db.read` продолжает выдавать упавшую реплику каждым вторым вызовом, и такие запросы завершаются ошибкой (до 30 с ожидания при поиске адреса остановленного контейнера). Это и есть вопрос 4 лабы: доработка `db.py` описана в ответе на него."
   },
   {
    "type": "code",
    "lang": "text",
    "path": "k6 во время остановки реплики",
-   "text": "метрика                      avg       med     p(95)\nhttp_req_duration         7.05ms    2.59ms   12.49ms\nname:list                 3.93ms    2.49ms    7.48ms\nname:order               15.67ms   13.86ms   24.62ms\nname:product               6.2ms    2.55ms    5.48ms\nname:search              25.45ms    5.87ms   12.37ms\nname:top                  5.25ms    2.09ms    4.05ms\nhttp_req_failed       0.00% 0 out of 19569\nhttp_reqs             19569 279.433438/s"
+   "text": "http_req_duration..............: avg=4.47ms   min=144.57µs med=367.63µs max=29.9s    p(90)=1.78ms   p(95)=4.17ms\n{ name:list }................: avg=1.14ms   min=148.87µs med=332.59µs max=515.19ms p(90)=678.28µs p(95)=875.38µs\n{ name:order }...............: avg=23.28ms  min=342.24µs med=2.37ms   max=1.19s    p(90)=22.11ms  p(95)=50.72ms\n{ name:product }.............: avg=4.75ms   min=152.12µs med=371.83µs max=29.9s    p(90)=3.16ms   p(95)=3.88ms\n{ name:search }..............: avg=2.47ms   min=158.91µs med=530.99µs max=558.94ms p(90)=1.36ms   p(95)=2.88ms\n{ name:top }.................: avg=1.55ms   min=144.57µs med=330.61µs max=448.5ms  p(90)=676.64µs p(95)=924.62µs\nhttp_req_failed................: 8.79%  1767 out of 20082\nhttp_reqs......................: 20082  286.687055/s"
+  },
+  {
+   "type": "p",
+   "text": "Замер первой версии (`results/lab6_k6.txt`):"
   },
   {
    "type": "code",
    "lang": "text",
-   "path": "docker stats (замер лабы 6)",
-   "text": "shop-lb-1 17.11% 12.37MiB / 64MiB\nshop-consumer-1 3.14% 26.14MiB / 128MiB\nshop-app3-1 31.95% 60.04MiB / 200MiB\nshop-app1-1 31.17% 60.4MiB / 200MiB\nshop-app2-1 31.55% 61.32MiB / 200MiB\nshop-postgres-r2-1 26.80% 151.5MiB / 384MiB\nshop-postgres-r1-1 13.39% 112.7MiB / 384MiB\nshop-redis6-1 0.84% 6.848MiB / 96MiB\nshop-redis2-1 5.96% 8.074MiB / 96MiB\nshop-redis5-1 4.09% 6.914MiB / 96MiB\nshop-postgres-1 5.88% 240MiB / 512MiB\nshop-rabbitmq-1 4.62% 134.6MiB / 384MiB\nshop-redis3-1 8.97% 7.27MiB / 96MiB\nshop-redis1-1 2.82% 7.652MiB / 96MiB\nshop-redis4-1 3.97% 7.172MiB / 96MiB"
+   "path": "docker compose run --rm k6 run /scripts/load.js",
+   "text": "http_req_duration..............: avg=3.87ms   min=990.56µs med=2.56ms   max=198.82ms p(90)=6.28ms   p(95)=12.72ms\n{ name:list }................: avg=3.29ms   min=1.24ms   med=2.45ms   max=84.51ms  p(90)=4.16ms   p(95)=6.41ms\n{ name:order }...............: avg=15.82ms  min=9.54ms   med=14.01ms  max=96.31ms  p(90)=20.79ms  p(95)=24.94ms\n{ name:product }.............: avg=3ms      min=990.56µs med=2.5ms    max=95.78ms  p(90)=4.41ms   p(95)=5.36ms\n{ name:search }..............: avg=6.28ms   min=1.49ms   med=5.79ms   max=86.68ms  p(90)=8.64ms   p(95)=10.4ms\n{ name:top }.................: avg=3.2ms    min=1.03ms   med=2.09ms   max=198.82ms p(90)=3.42ms   p(95)=4.35ms\nhttp_req_failed................: 0.00%  0 out of 20171\nhttp_reqs......................: 20171  287.913742/s"
   },
   {
    "type": "h1",
    "text": "Результаты",
    "numbered": true
+  },
+  {
+   "type": "p",
+   "text": "Журнал замеров по лабам 1–6 приведён в таблице 3, динамика p95 — на рисунке 2. Строки 1–7 журнала сняты в ноябре на первой версии проекта; 01.12.2026 проект сверен с полной методичкой (имена сервисов, код, конфигурации), строка 8 и опыты с отказами сняты заново на итоговом стенде."
   },
   {
    "type": "table",
@@ -251,6 +250,7 @@
     "RPS",
     "p95, мс",
     "Ошибки, %",
+    "p95 search, мс",
     "p95 order, мс",
     "Узкое место"
    ],
@@ -260,6 +260,7 @@
      "238,6",
      "168,4",
      "0,00",
+     "19,4",
      "235,2",
      "postgres (до 800% CPU)"
     ],
@@ -268,6 +269,7 @@
      "240,3",
      "204,7",
      "0,00",
+     "13,0",
      "216,8",
      "postgres (до 780% CPU)"
     ],
@@ -276,14 +278,16 @@
      "266,3",
      "204,6",
      "0,00",
+     "7,3",
      "209,9",
-     "воркеры app (до 32% при лимите 50%)"
+     "воркеры app (до 32% при лимите 50%); postgres 30%"
     ],
     [
      "4",
      "261,6",
      "205,8",
      "0,00",
+     "14,1",
      "220,6",
      "воркеры app (до 39% при лимите 50%)"
     ],
@@ -292,6 +296,7 @@
      "289,2",
      "10,5",
      "0,00",
+     "9,3",
      "39,3",
      "воркеры app (~33%), postgres ~32%"
     ],
@@ -300,8 +305,9 @@
      "287,9",
      "12,7",
      "0,00",
+     "10,4",
      "24,9",
-     "воркеры app (~32%), primary ~5%"
+     "воркеры app (~32%); primary ~5%"
     ]
    ]
   },
@@ -313,7 +319,7 @@
   },
   {
    "type": "p",
-   "text": "Чтение каталога ушло с primary на реплики: загрузка primary — около 5% CPU (таблица 3, рисунок 2). p95 сохранился на уровне ~12 мс, p95 заказа снизился до 24,9 мс."
+   "text": "Чтение каталога ушло с primary на реплики: загрузка primary — около 5% CPU. p95 сохранился на уровне ~12 мс, p95 заказа снизился до 24,9 мс."
   },
   {
    "type": "h1",
@@ -322,19 +328,23 @@
   },
   {
    "type": "p",
-   "text": "**Как работает потоковая репликация?** Primary пишет все изменения в журнал WAL и передаёт его репликам. Реплика при первом старте копирует всю базу (`pg_basebackup`, `db/replica-entrypoint.sh`), затем непрерывно применяет WAL. Отставание у нас — единицы миллисекунд (`pg_stat_replication`)."
+   "text": "**1. WAL.** Журнал, куда PostgreSQL записывает каждое изменение до изменения самих данных. Реплика при старте копирует всю базу (`pg_basebackup`, `db/replica-entrypoint.sh`), затем получает поток WAL от primary и применяет его у себя."
   },
   {
    "type": "p",
-   "text": "**Как разделены чтение и запись?** `app/db.py`: каталог, поиск и статистика читаются с реплик по очереди, заказы пишутся в primary. Запись на реплику невозможна: `cannot execute INSERT in a read-only transaction`."
+   "text": "**2. Почему GET /orders/{id} с primary.** Read-your-writes: покупатель сразу после создания запрашивает заказ, а реплика могла его ещё не получить → 404. Ещё пример: после заказа карточка товара, прочитанная с отстающей реплики, покажет старый остаток и попадёт в кэш на 60 с; или пользователь сменил пароль и сразу входит — проверка по реплике отклонит новый пароль."
   },
   {
    "type": "p",
-   "text": "**Почему `GET /orders/{id}` читает с primary?** Read-your-writes: покупатель сразу после создания заказа запрашивает его, а реплика могла ещё не получить запись."
+   "text": "**3. Асинхронная репликация.** Primary подтверждает коммит, не дожидаясь реплик. При падении primary теряются транзакции, которые он подтвердил, но ещё не успел отправить репликам (у нас отставание — миллисекунды). Синхронная репликация (`synchronous_commit`) не теряет, но каждая запись ждёт реплику."
   },
   {
    "type": "p",
-   "text": "**Что будет при падении реплики? А primary?** Реплики: запрос уходит на другую реплику или primary, упавшая пропускается 10 с — опыт показал 0 ошибок. Primary: запись невозможна, чтение продолжает работать. Автоматическое повышение реплики до primary (Patroni и т.п.) в проекте не делали — это следующий шаг."
+   "text": "**4. Доработка db.py при падении реплики.** Сейчас `read` просто берёт следующий пул по кругу, и запрос на упавшую реплику падает с ошибкой (опыт: `results/lab6_failover_k6.txt`). Доработка: обернуть чтение — при ошибке соединения или таймауте повторить на следующей реплике, а затем на primary; упавшую реплику помечать и пропускать N секунд (circuit breaker); проверять реплики фоново через `pg_is_in_recovery()`."
+  },
+  {
+   "type": "p",
+   "text": "**5. pg_promote().** Превращает реплику в primary: она выходит из режима восстановления и начинает принимать запись. Автоматически это делают Patroni (кластер с выбором лидера через etcd/Consul), repmgr, pg_auto_failover; в облаках — управляемые сервисы."
   },
   {
    "type": "h1",
@@ -343,7 +353,7 @@
   },
   {
    "type": "p",
-   "text": "Настроена потоковая репликация на две реплики со слотами, приложение разделяет чтение и запись с учётом read-your-writes. Проверено: реплики в состоянии streaming с отставанием в миллисекунды, запись на реплику запрещена, отказ реплики под нагрузкой не даёт ошибок. Ограничение: автоматический failover primary (Patroni) не реализован — при падении primary запись невозможна."
+   "text": "Настроена потоковая репликация на две реплики, приложение разделяет чтение и запись с учётом read-your-writes. Проверено: обе реплики в состоянии streaming с отставанием в доли миллисекунды, запись на реплику отклоняется. Опыт с отказом показал слабое место простого round-robin — без обхода упавшей реплики 8,8% запросов завершились ошибкой."
   }
  ]
 }

@@ -131,13 +131,13 @@
   },
   {
    "type": "p",
-   "text": "Работа зафиксирована коммитом «Лаб 0: структура проекта» с тегом `lab-0`. Далее каждая лабораторная завершается своим коммитом и тегом `lab-N` (листинг ниже — итоговая история всех лаб)."
+   "text": "Работа зафиксирована коммитом «Лаб 0: структура проекта» с тегом `lab-0`. Далее каждая лабораторная завершается своим коммитом и тегом `lab-N`; после получения полной методички проект сверен с ней отдельным коммитом поверх тега `lab-8` (листинг ниже)."
   },
   {
    "type": "code",
    "lang": "text",
-   "path": "git log --oneline --decorate --reverse",
-   "text": "a3ffbd8 (tag: lab-0) Лаб 0: структура проекта\nf8b3440 (tag: lab-1) Лаб 1: FastAPI + PostgreSQL в Docker\nf1ac7d8 (tag: lab-2) Лаб 2: Nginx + 3 воркера\n65b23a0 (tag: lab-3) Лаб 3: кэш Redis (cache-aside, TTL, инвалидация)\n22a16ae (tag: lab-4) Лаб 4: Redis Cluster из 6 узлов, failover; nginx: zone + resolve\n25bc70f (tag: lab-5) Лаб 5: RabbitMQ, асинхронная обработка заказов (consumer)\ne4c463d (tag: lab-6) Лаб 6: реплики PostgreSQL, чтение с реплик, запись в primary\nf53305f (tag: lab-7) Лаб 7: PgBouncer, postgresql.conf, индексы, EXPLAIN ANALYZE, pg_stat_statements\na7c70ab (tag: lab-8) Лаб 8: edge-кэш (CDN), Prometheus, Grafana, экспортеры, метрики приложения"
+   "path": "git log --oneline --decorate -12",
+   "text": "cc9613a (HEAD -> main, origin/main, origin/HEAD) Сверка с методичкой: код, конфиги и замеры итогового стенда\nb468d58 Витрина: цены в тенге, логотип, места в хитах, подсветка малого остатка\nfaa4f37 Витрина магазина /shop/: каталог, поиск, покупка, журнал запросов\ne8cf9c5 Отчёты по лабам 0–8 (docx), скрипт проверки стенда\n15c94e4 CLAUDE.md: где лежат скриншоты README\n92bbd5b README: схема, скриншоты, объяснения по лабам\naa3fce3 Скриншот Grafana, заметки по проверке\nf2718e7 Исправления по ревью: идемпотентный redis-init, слоты репликации, гонка кэша, метрики очереди, версии, порты на localhost\n359797a Документация: README, журнал замеров, ответы на вопросы лаб 3–8\na7c70ab (tag: lab-8) Лаб 8: edge-кэш (CDN), Prometheus, Grafana, экспортеры, метрики приложения\nf53305f (tag: lab-7) Лаб 7: PgBouncer, postgresql.conf, индексы, EXPLAIN ANALYZE, pg_stat_statements\ne4c463d (tag: lab-6) Лаб 6: реплики PostgreSQL, чтение с реплик, запись в primary"
   },
   {
    "type": "h1",

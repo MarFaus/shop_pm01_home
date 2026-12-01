@@ -19,7 +19,7 @@
   },
   {
    "type": "p",
-   "text": "Вынести медленную оплату заказа из запроса пользователя в очередь RabbitMQ: API резервирует товар и сразу отвечает `202 Accepted`, а оплату выполняет отдельный обработчик (consumer)."
+   "text": "Убрать медленную оплату из запроса `POST /orders`: API принимает заказ за миллисекунды и кладёт задачу в очередь RabbitMQ, а оплату проводит отдельный сервис-обработчик (consumer)."
   },
   {
    "type": "h1",
@@ -28,7 +28,7 @@
   },
   {
    "type": "p",
-   "text": "Заказ нельзя потерять ни при сбое публикации, ни при перезапуске брокера, ни при повторной доставке. Меры надёжности — в таблице 1."
+   "text": "Заказ нельзя потерять ни при перезапуске брокера, ни при повторной доставке. Меры надёжности — в таблице 1."
   },
   {
    "type": "table",
@@ -40,27 +40,23 @@
    "rows": [
     [
      "Перезапуск RabbitMQ",
-     "durable-очередь + persistent-сообщения"
+     "очередь durable, сообщения persistent"
     ],
     [
-     "Брокер не принял сообщение",
-     "publisher_confirms"
+     "consumer не найдёт заказ",
+     "публикация после COMMIT транзакции"
     ],
     [
-     "Consumer увидел заказ раньше коммита",
-     "публикация после коммита транзакции"
-    ],
-    [
-     "Публикация не удалась",
-     "consumer переотправляет pending старше 5 минут"
+     "Сбой consumer во время оплаты",
+     "ack только после записи в БД (message.process), иначе сообщение вернётся"
     ],
     [
      "Повторная доставка",
-     "UPDATE … WHERE status = 'pending' (идемпотентность)"
+     "идемпотентный UPDATE … WHERE status = 'pending'"
     ],
     [
-     "Ошибка обработки",
-     "dead letter queue orders.dead"
+     "Перегрузка consumer",
+     "prefetch 10: не больше 10 неподтверждённых сообщений"
     ]
    ]
   },
@@ -91,17 +87,17 @@
    "type": "code",
    "lang": "python",
    "path": "app/mq.py",
-   "text": "async def declare(channel: aio_pika.abc.AbstractChannel) -> aio_pika.abc.AbstractQueue:\n    \"\"\"Объявить очереди. Вызывают и API, и consumer — кто стартует первым.\"\"\"\n    await channel.declare_queue(DEAD_QUEUE, durable=True)\n    # durable — очередь переживает перезапуск RabbitMQ;\n    # x-dead-letter-* — отклонённые сообщения уходят в orders.dead, а не теряются\n    return await channel.declare_queue(\n        QUEUE, durable=True,\n        arguments={\"x-dead-letter-exchange\": \"\", \"x-dead-letter-routing-key\": DEAD_QUEUE},\n    )\n\n\nasync def init() -> None:\n    global _connection, _channel\n    # connect_robust сам переподключается, если RabbitMQ перезапустился\n    _connection = await aio_pika.connect_robust(RABBITMQ_URL)\n    # publisher_confirms: publish() ждёт подтверждения, что брокер принял сообщение\n    _channel = await _connection.channel(publisher_confirms=True)\n    await declare(_channel)\n\n\nasync def close() -> None:\n    if _connection is not None:\n        await _connection.close()\n\n\nasync def publish_order(order_id: int) -> None:\n    message = aio_pika.Message(\n        json.dumps({\"order_id\": order_id}).encode(),\n        content_type=\"application/json\",\n        delivery_mode=aio_pika.DeliveryMode.PERSISTENT,   # сообщение пишется на диск\n    )\n    await _channel.default_exchange.publish(message, routing_key=QUEUE)"
+   "text": "\"\"\"Работа с RabbitMQ.\"\"\"\nimport json\nimport os\n\nimport aio_pika\n\nRABBITMQ_URL = os.getenv(\"RABBITMQ_URL\", \"amqp://shop:shop@rabbitmq:5672/\")\nORDERS_QUEUE = \"orders.process\"\n\n\nasync def connect():\n    # connect_robust сам переподключается, если RabbitMQ перезапустился\n    connection = await aio_pika.connect_robust(RABBITMQ_URL)\n    channel = await connection.channel()\n    # durable=True — очередь переживёт перезапуск RabbitMQ\n    queue = await channel.declare_queue(ORDERS_QUEUE, durable=True)\n    return connection, channel, queue\n\n\nasync def publish(channel, payload: dict):\n    message = aio_pika.Message(\n        body=json.dumps(payload).encode(),\n        content_type=\"application/json\",\n        # PERSISTENT — сообщение записывается на диск\n        delivery_mode=aio_pika.DeliveryMode.PERSISTENT,\n    )\n    await channel.default_exchange.publish(message, routing_key=ORDERS_QUEUE)"
   },
   {
    "type": "p",
-   "text": "Создание заказа: товар резервируется в транзакции, заказ сохраняется со статусом `pending`, после коммита номер публикуется в очередь:"
+   "text": "Создание заказа: товар резервируется в транзакции, заказ сохраняется со статусом `pending`, после коммита номер публикуется в очередь, ответ — `202 Accepted`:"
   },
   {
    "type": "code",
    "lang": "python",
    "path": "app/main.py",
-   "text": "@app.post(\"/orders\", status_code=202)\nasync def create_order(order: OrderIn):\n    \"\"\"Резервирует товар и ставит заказ в очередь на оплату.\n\n    202 Accepted: заказ принят, но ещё не обработан (status = pending).\n    Оплату (медленный платёжный шлюз) выполняет consumer.py.\n    \"\"\"\n    # Запись — только на primary (реплики доступны лишь для чтения)\n    async with db.primary.acquire() as conn:\n        async with conn.transaction():\n            # FOR UPDATE блокирует строку: два покупателя не купят один товар\n            product = await conn.fetchrow(\n                \"SELECT price, stock FROM products WHERE id = $1 FOR UPDATE\",\n                order.product_id,\n            )\n            if product is None:\n                raise HTTPException(404, \"Товар не найден\")\n            if product[\"stock\"] < order.quantity:\n                raise HTTPException(409, \"Недостаточно товара на складе\")\n            await conn.execute(\n                \"UPDATE products SET stock = stock - $1 WHERE id = $2\",\n                order.quantity, order.product_id,\n            )\n            row = await conn.fetchrow(\n                \"\"\"INSERT INTO orders (product_id, quantity, total, status)\n                   VALUES ($1, $2, $3, 'pending')\n                   RETURNING id, product_id, quantity, total, status, created_at\"\"\",\n                order.product_id, order.quantity, product[\"price\"] * order.quantity,\n            )\n    # Публикуем ПОСЛЕ коммита: consumer не должен увидеть заказ, которого ещё нет в БД\n    try:\n        await mq.publish_order(row[\"id\"])\n    except Exception as exc:  # noqa: BLE001\n        # Заказ уже сохранён — не теряем его: consumer переотправит «застрявшие» pending\n        log.warning(\"заказ %s не поставлен в очередь: %r\", row[\"id\"], exc)\n    # Инвалидация: остаток товара изменился — старая карточка в кэше неверна\n    await cache.delete(f\"product:{order.product_id}\")\n    return dict(row)"
+   "text": "@app.post(\"/orders\", status_code=202)        # 202 Accepted — «принято в обработку»\nasync def create_order(order: OrderIn):\n    async with app.state.db.write.acquire() as conn:\n        async with conn.transaction():\n            # FOR UPDATE блокирует строку: два покупателя не купят один товар\n            product = await conn.fetchrow(\n                \"SELECT price, stock FROM products WHERE id = $1 FOR UPDATE\",\n                order.product_id,\n            )\n            if product is None:\n                raise HTTPException(404, \"Товар не найден\")\n            if product[\"stock\"] < order.quantity:\n                raise HTTPException(409, \"Недостаточно товара на складе\")\n            await conn.execute(\n                \"UPDATE products SET stock = stock - $1 WHERE id = $2\",\n                order.quantity, order.product_id,\n            )\n            row = await conn.fetchrow(\n                \"\"\"INSERT INTO orders (product_id, quantity, total, status)\n                   VALUES ($1, $2, $3, 'pending')\n                   RETURNING id, product_id, quantity, total, status, created_at\"\"\",\n                order.product_id, order.quantity, product[\"price\"] * order.quantity,\n            )\n    # Публикуем ПОСЛЕ коммита: consumer должен найти заказ в БД\n    await mq.publish(app.state.mq_channel, {\"order_id\": row[\"id\"]})\n    # Остаток товара изменился — удаляем устаревшую карточку\n    await app.state.cache.delete(f\"product:{order.product_id}\")\n    return dict(row)"
   },
   {
    "type": "h2",
@@ -109,23 +105,33 @@
   },
   {
    "type": "p",
-   "text": "Consumer берёт до 50 сообщений одновременно (prefetch): пока одно ждёт «шлюз» 0,2 с, обрабатываются остальные — около 250 заказов в секунду."
+   "text": "Каждое сообщение обрабатывается в отдельной задаче; одновременно в работе не больше `prefetch` = 10 сообщений. При оплате 0,2 с это ~50 заказов в секунду на один consumer."
   },
   {
    "type": "code",
    "lang": "python",
    "path": "app/consumer.py",
-   "text": "async def process(pool: asyncpg.Pool, message: aio_pika.abc.AbstractIncomingMessage) -> None:\n    # requeue=False: при исключении сообщение уходит в orders.dead, а не по кругу\n    async with message.process(requeue=False):\n        order_id = json.loads(message.body)[\"order_id\"]\n        with PROCESSING.time():\n            await asyncio.sleep(PAYMENT_DELAY)   # имитация платёжного шлюза\n            # AND status = 'pending' — идемпотентность: повторное сообщение ничего не испортит\n            result = await pool.execute(\n                \"\"\"UPDATE orders SET status = 'processed', processed_at = now()\n                   WHERE id = $1 AND status = 'pending'\"\"\",\n                order_id,\n            )\n        if result == \"UPDATE 1\":\n            ORDERS.labels(\"processed\").inc()\n        else:\n            ORDERS.labels(\"skipped\").inc()\n            log.info(\"заказ %s уже обработан или не найден\", order_id)\n\n\nasync def resend_stuck(pool: asyncpg.Pool) -> None:\n    \"\"\"Страховка: API создало заказ, но не смогло положить его в очередь.\"\"\"\n    while True:\n        await asyncio.sleep(60)\n        try:\n            ids = await pool.fetch(\n                f\"\"\"SELECT id FROM orders\n                    WHERE status = 'pending' AND created_at < now() - interval '{STUCK_AFTER}'\n                    LIMIT 500\"\"\"\n            )\n            for row in ids:\n                await mq.publish_order(row[\"id\"])\n            if ids:\n                log.warning(\"повторно отправлено застрявших заказов: %d\", len(ids))\n        except Exception as exc:  # noqa: BLE001\n            log.warning(\"resend_stuck: %r\", exc)"
+   "text": "async def handle(db, message):\n    # process(): успех — ack, исключение — сообщение вернётся в очередь\n    async with message.process(requeue=True):\n        order_id = json.loads(message.body)[\"order_id\"]\n        await asyncio.sleep(PAYMENT_DELAY)       # «медленная оплата»\n        # Сделайте сами (лаб 5): идемпотентный UPDATE. Условие status = 'pending'\n        # не даст повторному сообщению с тем же order_id что-то изменить:\n        # уже обработанный заказ под условие не попадёт (UPDATE 0).\n        await db.execute(\n            \"\"\"UPDATE orders SET status = 'processed', processed_at = now()\n               WHERE id = $1 AND status = 'pending'\"\"\",\n            order_id,\n        )\n        print(f\"[{NAME}] заказ {order_id} обработан\", flush=True)\n\n\nasync def safe_handle(db, message):\n    try:\n        await handle(db, message)\n    except Exception as e:\n        print(f\"[{NAME}] ошибка: {e!r}\", flush=True)\n\n\nasync def main():\n    db = await asyncpg.create_pool(DATABASE_URL, min_size=1, max_size=PREFETCH,\n                                   statement_cache_size=STATEMENT_CACHE)\n    connection, channel, queue = await mq.connect()\n    await channel.set_qos(prefetch_count=PREFETCH)\n    print(f\"[{NAME}] жду сообщения...\", flush=True)\n\n    async with queue.iterator() as it:\n        async for message in it:\n            # Каждое сообщение — в отдельной задаче, параллельно\n            task = asyncio.create_task(safe_handle(db, message))\n            _tasks.add(task)\n            task.add_done_callback(_tasks.discard)"
+  },
+  {
+   "type": "h2",
+   "text": "Ограничения брокера"
   },
   {
    "type": "p",
-   "text": "Ограничения брокера заданы в `rabbitmq/limits.conf`; healthcheck выполняется через `nc -z` — штатный `rabbitmq-diagnostics` давал всплески CPU до 150% каждые 10 с."
+   "text": "Порог памяти поднят относительно методички: RabbitMQ 3.13 с веб-панелью занимает ~180 МБ уже без нагрузки, и порог 180MB сразу включал memory alarm — издатели блокировались, `POST /orders` висел по 30 с (25% ошибок в load.js). После правки — 0 ошибок."
   },
   {
    "type": "code",
-   "lang": "ini",
+   "lang": "text",
    "path": "rabbitmq/limits.conf",
-   "text": "# Ограничения RabbitMQ (дополняют стандартный конфиг образа).\n# Контейнеру выделено 384 МБ. Когда RabbitMQ займёт 256 МБ, он включит\n# «flow control» и притормозит издателей, а не упадёт по нехватке памяти.\nvm_memory_high_watermark.absolute = 256MiB\n# Если на диске осталось меньше 200 МБ — тоже притормозить издателей\ndisk_free_limit.absolute = 200MB\n# Метрики для Prometheus по каждой очереди (с меткой queue), а не сумма всех\nprometheus.return_per_object_metrics = true"
+   "text": "# При превышении порога RabbitMQ временно перестаёт принимать сообщения\n# Отступление от методички (там 180MB при mem_limit 256m): RabbitMQ 3.13 с веб-панелью\n# занимает ~180 МБ уже без нагрузки, тревога «low on memory» срабатывала постоянно\n# и блокировала издателей — POST /orders висел по 30 с. Поэтому 256 МиБ при mem_limit 384m.\nvm_memory_high_watermark.absolute = 256MiB\ndisk_free_limit.absolute = 200MB"
+  },
+  {
+   "type": "code",
+   "lang": "yaml",
+   "path": "docker-compose.yml",
+   "text": "  # ---------- RabbitMQ и обработчик заказов (лаб 5) ----------\n  rabbitmq:\n    image: rabbitmq:3.13-management-alpine\n    hostname: rabbitmq           # имя узла RabbitMQ зависит от hostname\n    environment:\n      RABBITMQ_DEFAULT_USER: shop\n      RABBITMQ_DEFAULT_PASS: shop\n    volumes:\n      - ./rabbitmq/limits.conf:/etc/rabbitmq/conf.d/20-limits.conf:ro\n      - rabbitdata:/var/lib/rabbitmq\n    ports:\n      - \"15672:15672\"            # веб-панель\n    mem_limit: 384m            # в методичке 256m — мало, см. rabbitmq/limits.conf\n    healthcheck:\n      test: [\"CMD\", \"rabbitmq-diagnostics\", \"-q\", \"ping\"]\n      interval: 10s\n      timeout: 5s\n      retries: 12\n      start_period: 20s\n    networks: [backend]\n\n  # Тот же образ приложения, но другая команда запуска\n  consumer:\n    build: ./app\n    command: [\"python\", \"consumer.py\"]\n    environment:\n      # Сделайте сами (лаб 7): consumer тоже ходит в базу через PgBouncer\n      DATABASE_URL: postgresql://shop:shop@pgbouncer:6432/shop_rw\n      DB_STATEMENT_CACHE_SIZE: \"0\"\n      RABBITMQ_URL: amqp://shop:shop@rabbitmq:5672/\n      PAYMENT_DELAY_SEC: \"0.2\"\n      CONSUMER_PREFETCH: \"10\"\n    depends_on:\n      pgbouncer:\n        condition: service_started\n      rabbitmq:\n        condition: service_healthy\n    mem_limit: 128m\n    cpus: 0.5\n    restart: on-failure\n    networks: [backend]"
   },
   {
    "type": "h1",
@@ -134,7 +140,7 @@
   },
   {
    "type": "p",
-   "text": "Функциональные проверки выполнены скриптом `scripts/smoke.sh` на итоговом стенде (после лаб 8; `docker compose up -d --build`), последний прогон — 25.11.2026: пройдено 26 из 26. Нагрузочные замеры k6 сняты в момент сдачи каждой лабы и сохранены в `results/`. Результаты по лабе 5 — в таблице 2."
+   "text": "Пункты раздела «Проверка» методички автоматизированы скриптом `scripts/smoke.sh`. Скрипт запущен на итоговом стенде (`docker compose --profile monitoring up -d --build`) 01.12.2026: PASS=26 FAIL=0. Проверки этой лабораторной — в таблице 2."
   },
   {
    "type": "table",
@@ -149,45 +155,31 @@
    "rows": [
     [
      "T5.1",
-     "POST /orders — код ответа",
-     "202",
-     "202",
-     "пройден"
+     "POST /orders 202",
+     "как в методичке",
+     "совпадает",
+     "Пройден"
     ],
     [
      "T5.2",
-     "Статус заказа через 1 с",
-     "processed",
-     "processed",
-     "пройден"
+     "сразу pending",
+     "как в методичке",
+     "совпадает",
+     "Пройден"
     ],
     [
      "T5.3",
-     "GET /products/77 после заказа — X-Cache",
-     "MISS",
-     "MISS",
-     "пройден"
-    ],
-    [
-     "T5.r",
-     "Всплеск 150 заказов/с (k6/orders.js)",
-     "очередь не копится",
-     "p95 22 мс, очередь пустая",
-     "пройден"
-    ],
-    [
-     "T5.o",
-     "Перегрузка 300 заказов/с",
-     "0 ошибок, очередь разбирается",
-     "пик ~1200, разобрана за ~10 с",
-     "пройден"
+     "через секунду processed",
+     "как в методичке",
+     "совпадает",
+     "Пройден"
     ],
     [
      "T5.k6",
-     "Нагрузочный тест `k6/load.js` (до 50 VU, 70 с)",
-     "ошибок < 1%, p95 < 500 мс",
-     "ошибок 0,00%, p95 10,5 мс, 289,2 RPS",
-     "пройден"
+     "всплеск заказов k6/orders.js (30 VU)",
+     "ошибок < 1%",
+     "0 из 11 459, p95 103 мс",
+     "Пройден"
     ]
    ]
   },
@@ -197,31 +189,45 @@
   },
   {
    "type": "code",
-   "lang": "text",
+   "lang": "json",
    "path": "POST /orders {\"product_id\":555,\"quantity\":1}",
-   "text": "{\"id\":519558,\"product_id\":555,\"quantity\":1,\"total\":595.94,\"status\":\"pending\",\"created_at\":\"2026-11-25T15:47:13.503136+00:00\"}\nHTTP 202"
+   "text": "{\"id\":529567,\"product_id\":555,\"quantity\":1,\"total\":1653.01,\"status\":\"pending\",\"created_at\":\"2026-12-01T07:46:33.218171+00:00\"}"
   },
   {
    "type": "code",
-   "lang": "text",
+   "lang": "json",
    "path": "GET /orders/{id} через 1 с",
-   "text": "{\"id\":519558,\"product_id\":555,\"quantity\":1,\"total\":595.94,\"status\":\"processed\",\"created_at\":\"2026-11-25T15:47:13.503136+00:00\",\"processed_at\":\"2026-11-25T15:47:13.708197+00:00\"}"
+   "text": "{\"id\":529567,\"product_id\":555,\"quantity\":1,\"total\":1653.01,\"status\":\"processed\",\"created_at\":\"2026-12-01T07:46:33.218171+00:00\",\"processed_at\":\"2026-12-01T07:46:33.424573+00:00\"}"
   },
   {
    "type": "code",
    "lang": "text",
    "path": "rabbitmqctl list_queues",
-   "text": "Listing queues for vhost / ...\nname\tdurable\tmessages\tconsumers\targuments\norders.dead\ttrue\t0\t0\t[]\norders\ttrue\t0\t1\t[{\"x-dead-letter-exchange\",[]},{\"x-dead-letter-routing-key\",\"orders.dead\"}]"
+   "text": "Timeout: 60.0 seconds ...\nListing queues for vhost / ...\nname\tdurable\tmessages\tconsumers\norders.process\ttrue\t0\t1\norders.dead\ttrue\t0\t0\norders\ttrue\t0\t0"
   },
   {
    "type": "p",
-   "text": "Всплеск 300 заказов/с: очередь выросла до ~1200 сообщений и была разобрана после окончания теста (рисунок 2)."
+   "text": "Очереди `orders` и `orders.dead` остались в томе RabbitMQ от первой версии проекта и не используются."
+  },
+  {
+   "type": "p",
+   "text": "Всплеск заказов `k6/orders.js` (01.12.2026, `results/lab5_orders_k6.txt`): API принял 254 заказа/с при p95 103 мс без ошибок. consumer разбирает ~50 заказов/с, поэтому очередь копит разницу (рисунок 2): 10 сообщений в работе (Unacked = prefetch), подтверждение 48/с."
   },
   {
    "type": "figure",
-   "path": "../img/rabbitmq-queue.png",
-   "caption": "Очередь orders в RabbitMQ Management во время всплеска заказов",
+   "path": "shots/rabbitmq-queue.png",
+   "caption": "Очередь orders.process в RabbitMQ Management после всплеска заказов",
    "width_cm": 16
+  },
+  {
+   "type": "code",
+   "lang": "text",
+   "path": "docker compose run --rm k6 run /scripts/orders.js",
+   "text": "http_req_duration..............: avg=47.77ms min=10.4ms  med=39.17ms max=864.49ms p(90)=66.99ms  p(95)=103.41ms\nhttp_req_failed................: 0.00%  0 out of 11459\nhttp_reqs......................: 11459  254.367495/s"
+  },
+  {
+   "type": "p",
+   "text": "Замер load.js первой версии (`results/lab5_k6.txt`):"
   },
   {
    "type": "code",
@@ -235,6 +241,10 @@
    "numbered": true
   },
   {
+   "type": "p",
+   "text": "Журнал замеров по лабам 1–5 приведён в таблице 3, динамика p95 — на рисунке 3. Строки 1–7 журнала сняты в ноябре на первой версии проекта; 01.12.2026 проект сверен с полной методичкой (имена сервисов, код, конфигурации), строка 8 и опыты с отказами сняты заново на итоговом стенде."
+  },
+  {
    "type": "table",
    "caption": "Журнал замеров (k6/load.js)",
    "header": [
@@ -242,6 +252,7 @@
     "RPS",
     "p95, мс",
     "Ошибки, %",
+    "p95 search, мс",
     "p95 order, мс",
     "Узкое место"
    ],
@@ -251,6 +262,7 @@
      "238,6",
      "168,4",
      "0,00",
+     "19,4",
      "235,2",
      "postgres (до 800% CPU)"
     ],
@@ -259,6 +271,7 @@
      "240,3",
      "204,7",
      "0,00",
+     "13,0",
      "216,8",
      "postgres (до 780% CPU)"
     ],
@@ -267,14 +280,16 @@
      "266,3",
      "204,6",
      "0,00",
+     "7,3",
      "209,9",
-     "воркеры app (до 32% при лимите 50%)"
+     "воркеры app (до 32% при лимите 50%); postgres 30%"
     ],
     [
      "4",
      "261,6",
      "205,8",
      "0,00",
+     "14,1",
      "220,6",
      "воркеры app (до 39% при лимите 50%)"
     ],
@@ -283,6 +298,7 @@
      "289,2",
      "10,5",
      "0,00",
+     "9,3",
      "39,3",
      "воркеры app (~33%), postgres ~32%"
     ]
@@ -296,7 +312,7 @@
   },
   {
    "type": "p",
-   "text": "Заказ больше не ждёт шлюз: p95 заказа снизился с 220,6 до 39,3 мс, общий p95 — с 205,8 до 10,5 мс (таблица 3, рисунок 3)."
+   "text": "Заказ больше не ждёт шлюз: p95 заказа снизился с 220,6 до 39,3 мс, общий p95 — с 205,8 до 10,5 мс."
   },
   {
    "type": "h1",
@@ -305,23 +321,23 @@
   },
   {
    "type": "p",
-   "text": "**Зачем очередь?** Медленная часть (платёжный шлюз, 0,2 с) уходит из запроса пользователя. API резервирует товар, сохраняет заказ со статусом `pending`, кладёт номер в очередь и сразу отвечает `202 Accepted`. `consumer.py` выполняет оплату и ставит `processed`. p95 заказа упал с ~210 до ~25 мс."
+   "text": "**1. Публикация после коммита.** Если опубликовать внутри транзакции, а транзакция откатится, consumer получит номер несуществующего заказа. Если RabbitMQ упадёт между коммитом и публикацией, заказ останется `pending` навсегда — сообщения нет. Transactional Outbox: в той же транзакции пишем событие в таблицу `outbox`, отдельный процесс читает её и публикует, пока не получит подтверждение."
   },
   {
    "type": "p",
-   "text": "**Как не потерять заказ?** Очередь `durable`, сообщения `persistent` (переживут перезапуск RabbitMQ), `publisher_confirms` (API ждёт, что брокер принял сообщение). Подтверждение (ack) consumer отправляет только после записи в БД. Если публикация не удалась, заказ уже в БД, и consumer раз в минуту переотправляет «застрявшие» pending."
+   "text": "**2. Идемпотентный UPDATE.** `UPDATE orders SET status='processed' … WHERE id=$1 AND status='pending'`: повторная обработка того же сообщения ничего не изменит. RabbitMQ гарантирует доставку «хотя бы один раз» — если consumer упал после записи в БД, но до ack, сообщение придёт снова."
   },
   {
    "type": "p",
-   "text": "**Что если сообщение придёт дважды?** `UPDATE ... WHERE id = $1 AND status = 'pending'` — повтор ничего не изменит (идемпотентность). Сообщение, обработка которого упала с ошибкой, уходит в `orders.dead` (dead letter queue), а не крутится по кругу."
+   "text": "**3. Скорость consumer и prefetch.** Каждое сообщение ждёт «шлюз» 0,2 с, и одновременно в работе не больше `prefetch` = 10 сообщений: 10 / 0,2 = **~50 заказов/с**. Замер: после `orders.js` (254 заказа/с) очередь выросла до ~7 400 и разбиралась со скоростью ~45–50/с. Больше скорость — больший prefetch или больше consumer'ов."
   },
   {
    "type": "p",
-   "text": "**Что такое prefetch?** Сколько неподтверждённых сообщений consumer берёт сразу. 50 — пока одно ждёт шлюз, обрабатываются остальные: ~250 заказов/с."
+   "text": "**4. Eventual consistency.** Система приходит к согласованному состоянию не сразу, а через какое-то время: после 202 заказ `pending`, `processed` — через 0,2 с или позже. Интерфейс должен показывать «Заказ принят, оплачивается» и обновлять статус опросом `GET /orders/{id}` (или через WebSocket), а не обещать «Оплачено» сразу."
   },
   {
    "type": "p",
-   "text": "**Что показал всплеск 300 заказов/с?** Воркеры не успевали, очередь выросла до ~1200 и была разобрана за ~10 с после теста. Очередь сглаживает пики."
+   "text": "**5. Статус failed и DLQ.** При отказе оплаты в одной транзакции: `status='failed'` и `UPDATE products SET stock = stock + quantity`. Dead letter queue: сообщение, которое раз за разом падает с ошибкой (например, битые данные), после N попыток уходит в отдельную очередь, а не крутится вечно и не блокирует остальные; оттуда его разбирают вручную."
   },
   {
    "type": "h1",
@@ -330,7 +346,7 @@
   },
   {
    "type": "p",
-   "text": "Реализована асинхронная обработка заказов через RabbitMQ: API отвечает 202, оплату выполняет consumer. Обеспечены сохранность и идемпотентность (durable, persistent, confirms, DLQ, переотправка pending). Проверено, что очередь сглаживает всплеск в 300 заказов/с без ошибок. Ограничение: статус заказа становится `processed` не сразу, клиенту нужно опрашивать `GET /orders/{id}`."
+   "text": "Реализована асинхронная обработка заказов через RabbitMQ: API отвечает 202, оплату выполняет consumer. Сохранность и идемпотентность обеспечены durable-очередью, persistent-сообщениями, ack после записи и условием `status = 'pending'`. Пропускная способность consumer ограничена prefetch (~50 заказов/с) — пики накапливаются в очереди и разбираются позже."
   }
  ]
 }

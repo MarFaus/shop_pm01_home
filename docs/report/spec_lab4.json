@@ -19,7 +19,7 @@
   },
   {
    "type": "p",
-   "text": "Заменить одиночный Redis кластером из шести узлов (3 мастера + 3 реплики), чтобы кэш делился между узлами и переживал падение мастера без ошибок для пользователей."
+   "text": "Заменить одиночный Redis кластером из шести узлов (3 мастера + 3 реплики), который делит данные между узлами и переживает падение любого из них."
   },
   {
    "type": "h1",
@@ -44,19 +44,19 @@
     ],
     [
      "Отказоустойчивость",
-     "по реплике на мастер, cluster-node-timeout 5000"
+     "у каждого мастера реплика, cluster-node-timeout 5 с"
     ],
     [
-     "Смена IP контейнеров",
-     "cluster-preferred-endpoint-type hostname"
+     "Постоянные адреса узлов",
+     "статические IP 172.30.0.11–16 в сети backend"
     ],
     [
      "Сборка кластера",
-     "одноразовый контейнер redis-init, идемпотентный скрипт"
+     "одноразовый контейнер redis-init, повторный запуск ничего не ломает"
     ],
     [
-     "Задержки при failover",
-     "потолок 0,3 с на любую операцию с кэшем"
+     "Клиент",
+     "RedisCluster: сам вычисляет слот и обновляет карту узлов после failover"
     ]
    ]
   },
@@ -70,38 +70,60 @@
    "text": "Схема стенда"
   },
   {
+   "type": "p",
+   "text": "На рисунке 1 одиночный Redis заменён кластером `redis-1`–`redis-6`."
+  },
+  {
    "type": "figure",
    "path": "shots/lab4_stand.png",
    "caption": "Схема стенда лабы 4",
    "width_cm": 16
   },
   {
-   "type": "p",
-   "text": "На рисунке 1 одиночный Redis заменён кластером `redis1`–`redis6`."
-  },
-  {
    "type": "h2",
    "text": "Конфигурация узла"
   },
   {
+   "type": "p",
+   "text": "Комментарии вынесены на отдельные строки: в конфигурации из методички `#` стоял в одной строке с параметром, и Redis не запускался (`FATAL CONFIG … wrong number of arguments`)."
+  },
+  {
    "type": "code",
    "lang": "text",
-   "path": "redis/redis.conf (тег lab-4)",
-   "text": "# Узел Redis Cluster. Файл общий для всех шести узлов.\nport 6379\nprotected-mode no\n\n# Режим кластера: 16384 слота делятся между мастерами\ncluster-enabled yes\n# Сюда узел сам записывает состав кластера (в контейнере, не в git)\ncluster-config-file nodes.conf\n# Мастер не отвечает 5 секунд — считается упавшим, его место занимает реплика\ncluster-node-timeout 5000\n# Клиентам отдаём имена узлов (redis1...), а не IP: IP в Docker меняются\ncluster-preferred-endpoint-type hostname\n\n# Это кэш: на диск не сохраняем\nsave \"\"\nappendonly no\n\n# Каждому узлу — 48 МБ, при нехватке вытесняем давно не читанные ключи\nmaxmemory 48mb\nmaxmemory-policy allkeys-lru"
+   "path": "redis/redis.conf",
+   "text": "port 6379\nprotected-mode no\n\n# Режим кластера\ncluster-enabled yes\n# Redis сам ведёт этот файл\ncluster-config-file nodes.conf\n# через 5 с без ответа узел считается упавшим\ncluster-node-timeout 5000\n\n# Это кэш: на диск не сохраняем\nsave \"\"\nappendonly no\nmaxmemory 40mb\nmaxmemory-policy allkeys-lru"
   },
   {
    "type": "h2",
-   "text": "Сборка кластера"
+   "text": "Узлы и сборка кластера"
   },
   {
    "type": "p",
-   "text": "Скрипт выполняется контейнером `redis-init` после старта узлов. Повторный запуск не ломает собранный кластер — скрипт сразу завершается:"
+   "text": "Шаблон узла — YAML-якорь `&redis-node`; узлы получают постоянные адреса, остальным контейнерам адреса выдаются только из диапазона 172.30.1.x:"
+  },
+  {
+   "type": "code",
+   "lang": "yaml",
+   "path": "docker-compose.yml",
+   "text": "# Шаблон узла Redis Cluster\nx-redis-node: &redis-node\n  image: redis:7.4-alpine\n  command: redis-server /usr/local/etc/redis/redis.conf\n  volumes:\n    - ./redis/redis.conf:/usr/local/etc/redis/redis.conf:ro\n  mem_limit: 64m\n  restart: on-failure"
+  },
+  {
+   "type": "code",
+   "lang": "yaml",
+   "path": "docker-compose.yml",
+   "text": "  # ---------- Redis Cluster: 3 мастера + 3 реплики (лаб 4) ----------\n  redis-1:\n    <<: *redis-node\n    networks: { backend: { ipv4_address: 172.30.0.11 } }\n  redis-2:\n    <<: *redis-node\n    networks: { backend: { ipv4_address: 172.30.0.12 } }\n  redis-3:\n    <<: *redis-node\n    networks: { backend: { ipv4_address: 172.30.0.13 } }\n  redis-4:\n    <<: *redis-node\n    networks: { backend: { ipv4_address: 172.30.0.14 } }\n  redis-5:\n    <<: *redis-node\n    networks: { backend: { ipv4_address: 172.30.0.15 } }\n  redis-6:\n    <<: *redis-node\n    networks: { backend: { ipv4_address: 172.30.0.16 } }\n\n  # Одноразовый контейнер: собирает кластер и завершается\n  redis-init:\n    image: redis:7.4-alpine\n    volumes:\n      - ./redis/init-cluster.sh:/init-cluster.sh:ro\n    command: sh /init-cluster.sh\n    depends_on: [redis-1, redis-2, redis-3, redis-4, redis-5, redis-6]\n    restart: \"no\"\n    networks: [backend]"
+  },
+  {
+   "type": "code",
+   "lang": "yaml",
+   "path": "docker-compose.yml",
+   "text": "networks:\n  backend:\n    ipam:\n      config:\n        - subnet: 172.30.0.0/16\n          # Адреса остальным контейнерам выдаются только из 172.30.1.x,\n          # чтобы не занять постоянные адреса узлов Redis\n          ip_range: 172.30.1.0/24"
   },
   {
    "type": "code",
    "lang": "bash",
-   "path": "redis/cluster-init.sh (тег lab-4)",
-   "text": "#!/bin/sh\n# Собирает кластер из 6 узлов: 3 мастера + 3 реплики (по одной на мастер).\n# Запускается одноразовым контейнером redis-init после старта узлов.\nset -e\n\nif redis-cli -h redis1 cluster info | grep -q 'cluster_state:ok'; then\n  echo \"Кластер уже собран\"\n  exit 0\nfi\n\n# redis-cli --cluster create принимает только IP-адреса — узнаём их по именам\nADDRS=\"\"\nfor n in 1 2 3 4 5 6; do\n  ip=$(getent hosts \"redis$n\" | awk '{print $1}')\n  ADDRS=\"$ADDRS $ip:6379\"\ndone\necho \"Узлы:$ADDRS\"\n\n# --cluster-replicas 1: на каждый мастер по одной реплике\n# --cluster-yes: не спрашивать подтверждение\nredis-cli --cluster create $ADDRS --cluster-replicas 1 --cluster-yes\n\n# Ждём, пока все узлы договорятся о раскладке слотов\nfor i in $(seq 1 30); do\n  if redis-cli -h redis1 cluster info | grep -q 'cluster_state:ok'; then\n    echo \"Кластер готов\"\n    redis-cli -h redis1 cluster nodes\n    exit 0\n  fi\n  sleep 1\ndone\necho \"Кластер не собрался\" >&2\nexit 1"
+   "path": "redis/init-cluster.sh",
+   "text": "#!/bin/sh\nset -e\n\nNODES=\"172.30.0.11:6379 172.30.0.12:6379 172.30.0.13:6379 172.30.0.14:6379 172.30.0.15:6379 172.30.0.16:6379\"\n\necho \"Жду, пока все узлы Redis запустятся...\"\nfor n in $NODES; do\n  host=${n%:*}\n  until redis-cli -h \"$host\" ping >/dev/null 2>&1; do sleep 1; done\ndone\n\nif redis-cli -h 172.30.0.11 cluster info | grep -q \"cluster_state:ok\"; then\n  echo \"Кластер уже создан — ничего не делаю.\"\n  exit 0\nfi\n\necho \"Создаю кластер...\"\n# --cluster-replicas 1 : у каждого мастера по одной реплике\nredis-cli --cluster create $NODES --cluster-replicas 1 --cluster-yes\nredis-cli -h 172.30.0.11 cluster nodes"
   },
   {
    "type": "h2",
@@ -109,19 +131,23 @@
   },
   {
    "type": "p",
-   "text": "При заданной переменной `REDIS_CLUSTER_NODES` используется `RedisCluster`: клиент сам вычисляет слот ключа и после failover обновляет карту узлов. Каждая операция ограничена 0,3 с: без этого во время переключения отдельные запросы ждали до 10 с."
+   "text": "Достаточно указать один узел: остальные клиент узнаёт от него. `Cache.delete` удаляет ключи по одному — многоключевые команды в кластере работают только в пределах одного слота."
   },
   {
    "type": "code",
    "lang": "python",
-   "path": "app/cache.py",
-   "text": "REDIS_URL = os.getenv(\"REDIS_URL\", \"redis://localhost:6379/0\")\n# Если задан список узлов — работаем с Redis Cluster (лаб 4), иначе с одним Redis\nREDIS_CLUSTER_NODES = os.getenv(\"REDIS_CLUSTER_NODES\", \"\")\nCACHE_TTL = int(os.getenv(\"CACHE_TTL\", \"60\"))  # время жизни по умолчанию, секунд\n# Потолок на любую операцию с кэшем. Во время failover клиент кластера\n# переподключается и ретраит секундами — пользователь ждать не должен.\nCACHE_OP_TIMEOUT = float(os.getenv(\"CACHE_OP_TIMEOUT\", \"0.3\"))"
+   "path": "app/main.py",
+   "text": "@asynccontextmanager\nasync def lifespan(app: FastAPI):\n    # Выполняется при старте приложения: пулы БД, кэш, очередь\n    app.state.db = Database()\n    await app.state.db.connect()\n    # Достаточно ОДНОГО узла — остальные клиент узнает от него сам\n    app.state.redis = RedisCluster.from_url(REDIS_URL, decode_responses=True)\n    await app.state.redis.initialize()\n    app.state.cache = Cache(app.state.redis, enabled=CACHE_ENABLED)\n    app.state.mq_conn, app.state.mq_channel, _ = await mq.connect()\n    yield"
+  },
+  {
+   "type": "p",
+   "text": "Отладочный метод показывает слот и узел ключа:"
   },
   {
    "type": "code",
    "lang": "python",
-   "path": "app/cache.py",
-   "text": "async def init() -> None:\n    global _client\n    # Короткие таймауты: лучше сходить в БД, чем ждать зависший кэш\n    opts = dict(decode_responses=True, socket_timeout=0.5, socket_connect_timeout=0.5)\n    if REDIS_CLUSTER_NODES:\n        # Клиент кластера сам считает слот ключа (CRC16(key) % 16384)\n        # и идёт на нужный мастер; после failover обновляет карту узлов.\n        nodes = [ClusterNode(*addr.split(\":\")) for addr in REDIS_CLUSTER_NODES.split(\",\")]\n        _client = RedisCluster(startup_nodes=nodes, **opts)\n    else:\n        _client = redis.from_url(REDIS_URL, **opts)\n\n\nasync def close() -> None:\n    if _client is not None:\n        await _client.aclose()\n\n\nasync def get(key: str):\n    \"\"\"Значение из кэша или None (нет ключа или Redis недоступен).\"\"\"\n    try:\n        raw = await asyncio.wait_for(_client.get(key), CACHE_OP_TIMEOUT)\n    except Exception as exc:  # noqa: BLE001\n        log.warning(\"redis get %s: %r\", key, exc)\n        CACHE_REQUESTS.labels(\"error\").inc()\n        return None\n    if raw is None:\n        CACHE_REQUESTS.labels(\"miss\").inc()\n        return None\n    CACHE_REQUESTS.labels(\"hit\").inc()\n    return json.loads(raw)"
+   "path": "app/main.py",
+   "text": "@app.get(\"/admin/cache-node/{product_id}\")\nasync def cache_node(product_id: int):\n    \"\"\"На каком узле кластера лежит ключ товара.\"\"\"\n    key = f\"product:{product_id}\"\n    rc = app.state.redis\n    node = rc.get_node_from_key(key)\n    return {\n        \"key\": key,\n        \"hash_slot\": rc.keyslot(key),\n        \"node\": f\"{node.host}:{node.port}\",\n        \"cached\": await rc.exists(key) == 1,\n    }"
   },
   {
    "type": "h1",
@@ -130,7 +156,7 @@
   },
   {
    "type": "p",
-   "text": "Функциональные проверки выполнены скриптом `scripts/smoke.sh` на итоговом стенде (после лаб 8; `docker compose up -d --build`), последний прогон — 25.11.2026: пройдено 26 из 26. Нагрузочные замеры k6 сняты в момент сдачи каждой лабы и сохранены в `results/`. Результаты по лабе 4 — в таблице 2."
+   "text": "Пункты раздела «Проверка» методички автоматизированы скриптом `scripts/smoke.sh`. Скрипт запущен на итоговом стенде (`docker compose --profile monitoring up -d --build`) 01.12.2026: PASS=26 FAIL=0. Проверки этой лабораторной — в таблице 2."
   },
   {
    "type": "table",
@@ -145,31 +171,31 @@
    "rows": [
     [
      "T4.1",
-     "cluster info — состояние кластера",
      "cluster_state:ok",
-     "cluster_state:ok",
-     "пройден"
+     "как в методичке",
+     "совпадает",
+     "Пройден"
     ],
     [
      "T4.2",
-     "cluster nodes — число мастеров",
-     "3",
-     "3",
-     "пройден"
+     "3 master + 3 slave",
+     "как в методичке",
+     "совпадает",
+     "Пройден"
+    ],
+    [
+     "T4.3",
+     "ключи на разных узлах",
+     "как в методичке",
+     "совпадает",
+     "Пройден"
     ],
     [
      "T4.f",
-     "docker compose stop redis5 (мастер) под нагрузкой",
+     "docker compose stop redis-1 (мастер) под нагрузкой",
      "0 ошибок, реплика стала мастером",
-     "0 ошибок из 17 073, max 0,68 с",
-     "пройден"
-    ],
-    [
-     "T4.k6",
-     "Нагрузочный тест `k6/load.js` (до 50 VU, 70 с)",
-     "ошибок < 1%, p95 < 500 мс",
-     "ошибок 0,00%, p95 205,8 мс, 261,6 RPS",
-     "пройден"
+     "0 из 17 620; мастером стал redis-5",
+     "Пройден"
     ]
    ]
   },
@@ -177,23 +203,33 @@
    "type": "code",
    "lang": "text",
    "path": "redis-cli cluster info",
-   "text": "cluster_state:ok\ncluster_slots_assigned:16384\ncluster_slots_ok:16384\ncluster_slots_pfail:0\ncluster_slots_fail:0\ncluster_known_nodes:6\ncluster_size:3"
+   "text": "cluster_state:ok\ncluster_slots_assigned:16384\ncluster_known_nodes:6\ncluster_size:3"
   },
   {
    "type": "code",
    "lang": "text",
    "path": "redis-cli cluster nodes (адрес, роль, слоты)",
-   "text": "172.18.0.10:6379,redis2 master 5461-10922\n172.18.0.3:6379,redis1 myself,master 0-5460\n172.18.0.6:6379,redis3 master 10923-16383\n172.18.0.7:6379,redis4 slave \n172.18.0.8:6379,redis5 slave \n172.18.0.9:6379,redis6 slave"
+   "text": "172.30.0.11:6379 myself,slave \n172.30.0.12:6379 master 5461-10922\n172.30.0.13:6379 master 10923-16383\n172.30.0.14:6379 slave \n172.30.0.15:6379 master 0-5460\n172.30.0.16:6379 slave "
+  },
+  {
+   "type": "code",
+   "lang": "json",
+   "path": "GET /admin/cache-node/1..5",
+   "text": "{\"key\":\"product:1\",\"hash_slot\":0,\"node\":\"172.30.0.15:6379\",\"cached\":true}\n{\"key\":\"product:2\",\"hash_slot\":12387,\"node\":\"172.30.0.13:6379\",\"cached\":false}\n{\"key\":\"product:3\",\"hash_slot\":8258,\"node\":\"172.30.0.12:6379\",\"cached\":false}\n{\"key\":\"product:4\",\"hash_slot\":4261,\"node\":\"172.30.0.15:6379\",\"cached\":false}\n{\"key\":\"product:5\",\"hash_slot\":132,\"node\":\"172.30.0.15:6379\",\"cached\":false}"
   },
   {
    "type": "p",
-   "text": "Опыт с отказом (`results/lab4_failover_k6.txt`): через 20 с остановлен мастер `redis5`, через 20 с запущен снова. Его реплика стала мастером, вернувшийся узел встал репликой; ошибок нет:"
+   "text": "Опыт с отказом (`results/lab4_failover_k6.txt`, 01.12.2026): через 20 с после старта `load.js` остановлен мастер `redis-1`, через 20 с запущен снова. Его реплика `redis-5` стала мастером слотов 0–5460, вернувшийся `redis-1` встал репликой (листинг `cluster nodes` выше снят после опыта). Ошибок нет, но отдельные запросы ждали до 11,7 с, пока клиент искал новый мастер: в `Cache` из методички нет таймаута на операцию."
   },
   {
    "type": "code",
    "lang": "text",
    "path": "k6 во время остановки мастера Redis",
-   "text": "метрика                      avg       med     p(95)\nhttp_req_duration        22.91ms    2.28ms  206.31ms\nname:list                14.08ms    2.14ms   13.94ms\nname:order               216.1ms  206.99ms  220.84ms\nname:product             13.62ms    2.24ms       5ms\nname:search              14.82ms    4.96ms    9.71ms\nname:top                   4.6ms    1.84ms    3.59ms\nhttp_req_failed       0.00% 0 out of 17073\nhttp_reqs             17073 243.551765/s"
+   "text": "http_req_duration..............: avg=19.03ms  min=153.23µs med=356.46µs max=11.7s  p(90)=4.05ms   p(95)=11.85ms\n{ name:list }................: avg=19.94ms  min=167.18µs med=336.56µs max=10.28s p(90)=484.8µs  p(95)=555.37µs\n{ name:order }...............: avg=124.98ms min=11.17ms  med=17.5ms   max=10.69s p(90)=25.74ms  p(95)=31.36ms\n{ name:product }.............: avg=11.65ms  min=162.56µs med=358.05µs max=11.7s  p(90)=3.96ms   p(95)=4.39ms\n{ name:search }..............: avg=17.05ms  min=192.34µs med=398.16µs max=9.95s  p(90)=990.74µs p(95)=1.45ms\n{ name:top }.................: avg=11.3ms   min=153.23µs med=331.36µs max=9.92s  p(90)=460.5µs  p(95)=535.64µs\nhttp_req_failed................: 0.00%  0 out of 17620\nhttp_reqs......................: 17620  251.507424/s"
+  },
+  {
+   "type": "p",
+   "text": "Замер первой версии (`results/lab4_k6.txt`):"
   },
   {
    "type": "code",
@@ -207,6 +243,10 @@
    "numbered": true
   },
   {
+   "type": "p",
+   "text": "Журнал замеров по лабам 1–4 приведён в таблице 3, динамика p95 — на рисунке 2. Строки 1–7 журнала сняты в ноябре на первой версии проекта; 01.12.2026 проект сверен с полной методичкой (имена сервисов, код, конфигурации), строка 8 и опыты с отказами сняты заново на итоговом стенде."
+  },
+  {
    "type": "table",
    "caption": "Журнал замеров (k6/load.js)",
    "header": [
@@ -214,6 +254,7 @@
     "RPS",
     "p95, мс",
     "Ошибки, %",
+    "p95 search, мс",
     "p95 order, мс",
     "Узкое место"
    ],
@@ -223,6 +264,7 @@
      "238,6",
      "168,4",
      "0,00",
+     "19,4",
      "235,2",
      "postgres (до 800% CPU)"
     ],
@@ -231,6 +273,7 @@
      "240,3",
      "204,7",
      "0,00",
+     "13,0",
      "216,8",
      "postgres (до 780% CPU)"
     ],
@@ -239,14 +282,16 @@
      "266,3",
      "204,6",
      "0,00",
+     "7,3",
      "209,9",
-     "воркеры app (до 32% при лимите 50%)"
+     "воркеры app (до 32% при лимите 50%); postgres 30%"
     ],
     [
      "4",
      "261,6",
      "205,8",
      "0,00",
+     "14,1",
      "220,6",
      "воркеры app (до 39% при лимите 50%)"
     ]
@@ -260,7 +305,7 @@
   },
   {
    "type": "p",
-   "text": "Скорость осталась на уровне лабы 3 (таблица 3, рисунок 2), зато кэш больше не единая точка отказа: падение мастера под нагрузкой прошло без ошибок."
+   "text": "Скорость осталась на уровне лабы 3, зато кэш больше не единая точка отказа: падение мастера под нагрузкой прошло без ошибок."
   },
   {
    "type": "h1",
@@ -269,19 +314,23 @@
   },
   {
    "type": "p",
-   "text": "**Как кластер делит данные?** Пространство ключей — 16 384 слота, слот = CRC16(ключ) mod 16384. Каждый из 3 мастеров отвечает за треть слотов. Клиент (`RedisCluster` в `cache.py`) сам вычисляет слот и идёт на нужный узел. Проверка: `docker compose exec redis1 redis-cli cluster nodes`, ключи разошлись по мастерам примерно поровну."
+   "text": "**1. Скорость.** Почти не изменилась (p95 и RPS как в Лаб 3): один Redis и так отвечает за доли миллисекунды. Кластер нужен для объёма (память складывается по мастерам) и отказоустойчивости: у каждого мастера реплика, падение узла не убивает кэш."
   },
   {
    "type": "p",
-   "text": "**Зачем 6 узлов?** 3 мастера (шардирование — больше памяти и пропускной способности) + по реплике на каждый (отказоустойчивость). 3 — минимум мастеров для голосования при failover."
+   "text": "**2. На каком узле ключ.** Слот = CRC16(ключ) mod 16384; каждый мастер отвечает за свой диапазон слотов. Клиент `RedisCluster` знает карту слотов и сразу идёт на нужный узел. Проверка: `GET /admin/cache-node/{id}` показывает узел ключа."
   },
   {
    "type": "p",
-   "text": "**Что происходит при падении мастера?** Через `cluster-node-timeout` (5 с) остальные мастера признают его упавшим, и его реплика становится мастером. Опыт: под нагрузкой остановили redis5 — 0 ошибок, вернувшийся узел встал репликой. Чтобы во время переключения пользователь не ждал, на операции кэша стоит потолок 0,3 с: без него отдельные запросы висели до 10 с."
+   "text": "**3. MOVED и -c.** Узел, которому достался чужой ключ, отвечает `MOVED <слот> <адрес>` — «иди туда». `redis-cli -c` (cluster mode) сам переходит по таким ответам; без флага выводит ошибку."
   },
   {
    "type": "p",
-   "text": "**Почему в конфиге `cluster-preferred-endpoint-type hostname`?** IP контейнеров меняются при пересоздании, а имена (redis1…) постоянные."
+   "text": "**4. Остановка мастера.** Через `cluster-node-timeout` (5 с) остальные мастера признают его упавшим, реплика становится мастером, `cluster_state` снова `ok`; вернувшийся узел встаёт репликой. Опыт: `results/lab4_failover_k6.txt`, состав после — `results/lab4_cluster_after.txt`. Если упадут и мастер, и его реплика, треть слотов останется без хозяина: `cluster_state:fail` (по умолчанию `cluster-require-full-coverage yes`), запросы к кэшу падают с ошибкой. Приложение это переживает: `Cache` глотает ошибки, запросы идут в базу."
+  },
+  {
+   "type": "p",
+   "text": "**5. Hash-тег.** Если в ключе есть `{…}`, слот считается только по части в скобках: `{user:1}:cart` и `{user:1}:profile` попадут на один узел. Это нужно для операций над несколькими ключами (MGET, транзакции, Lua-скрипты) — в кластере они работают только в пределах одного слота."
   },
   {
    "type": "h1",
@@ -290,7 +339,7 @@
   },
   {
    "type": "p",
-   "text": "Развёрнут Redis Cluster из шести узлов, приложение переведено на клиент кластера. Проверено распределение слотов по трём мастерам и автоматический failover под нагрузкой без ошибок. Подобран потолок времени операции кэша, иначе ретраи клиента превращали отказ узла в задержки до 10 с."
+   "text": "Развёрнут Redis Cluster из шести узлов, приложение переведено на клиент кластера. Проверено распределение слотов по трём мастерам, размещение ключей на разных узлах и автоматический failover под нагрузкой без ошибок. Ограничение: без таймаута на операции кэша отдельные запросы во время переключения ждут до ~12 с."
   }
  ]
 }

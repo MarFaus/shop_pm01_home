@@ -19,7 +19,7 @@
   },
   {
    "type": "p",
-   "text": "Добавить перед балансировщиком edge-кэш (учебную модель CDN) и построить мониторинг: метрики приложения и экспортеры, сбор в Prometheus, дашборд в Grafana."
+   "text": "Поставить перед системой edge-кэш (локальную имитацию CDN) и добавить мониторинг: метрики приложения, экспортеры, Prometheus и Grafana. Это итоговая схема практикума."
   },
   {
    "type": "h1",
@@ -28,7 +28,7 @@
   },
   {
    "type": "p",
-   "text": "Edge-кэш кэширует только общие для всех ответы. Что кэшируется и что собирает мониторинг — в таблицах 1 и 2."
+   "text": "Edge-кэш кэширует только общие для всех ответы (таблица 1), мониторинг собирает метрики со всех компонентов (таблица 2)."
   },
   {
    "type": "table",
@@ -40,19 +40,19 @@
    ],
    "rows": [
     [
-     "/products*, /stats*",
-     "10 с (200), 5 с (404)",
-     "одинаковы для всех пользователей"
+     "/static/",
+     "отдаётся с edge, expires 7d",
+     "статика, до origin не доходит"
     ],
     [
-     "/orders*",
-     "нет",
-     "персональные данные, POST"
+     "GET /products…, /stats…",
+     "10 с (404 — 5 с)",
+     "каталог одинаков для всех"
     ],
     [
-     "/health, /docs",
-     "нет",
-     "служебные"
+     "/, POST /orders, /orders/{id}, /admin, /health",
+     "BYPASS",
+     "персональные данные и изменения"
     ]
    ]
   },
@@ -66,34 +66,29 @@
    ],
    "rows": [
     [
-     "app1–app3",
+     "app1–3",
      "/metrics (prometheus_client)",
-     "запросы, гистограмма времени, кэш"
+     "app_requests_total, app_request_duration_seconds, app_cache_total"
     ],
     [
-     "consumer",
-     ":9100/metrics",
-     "обработанные заказы, время обработки"
+     "lb",
+     "nginx-exporter ← stub_status",
+     "активные соединения, запросы"
     ],
     [
-     "edge",
-     "nginx-prometheus-exporter",
-     "соединения, запросы"
-    ],
-    [
-     "PostgreSQL ×3",
+     "PostgreSQL",
      "postgres-exporter",
-     "транзакции, соединения, строки"
+     "pg_stat_activity, транзакции"
     ],
     [
-     "Redis ×6",
-     "redis_exporter (multi-target)",
-     "команды, память, попадания"
+     "Redis Cluster",
+     "redis-exporter",
+     "память, команды, ключи"
     ],
     [
      "RabbitMQ",
      "встроенный плагин :15692",
-     "глубина очереди по метке queue"
+     "сообщения в очереди"
     ]
    ]
   },
@@ -107,14 +102,14 @@
    "text": "Схема стенда"
   },
   {
+   "type": "p",
+   "text": "Итоговый стенд (рисунок 1): клиент → edge → lb → воркеры; Prometheus опрашивает все компоненты раз в 5 секунд."
+  },
+  {
    "type": "figure",
    "path": "shots/lab8_stand.png",
    "caption": "Итоговая схема стенда (лаба 8)",
    "width_cm": 16
-  },
-  {
-   "type": "p",
-   "text": "Итоговый стенд (рисунок 1): клиент → edge → lb → воркеры; мониторинг опрашивает все сервисы раз в 5 секунд."
   },
   {
    "type": "h2",
@@ -122,13 +117,23 @@
   },
   {
    "type": "p",
-   "text": "`proxy_cache_lock` пропускает к origin только один запрос за устаревшим ответом, `proxy_cache_use_stale` отдаёт старую копию, если origin недоступен:"
+   "text": "`proxy_cache_lock` пропускает к origin только один запрос за устаревшим ответом (защита от cache stampede), `proxy_cache_use_stale` отдаёт старую копию, если origin недоступен. Витрина магазина отдаётся с edge на `/`:"
   },
   {
    "type": "code",
    "lang": "nginx",
    "path": "edge/default.conf",
-   "text": "resolver 127.0.0.11 valid=5s ipv6=off;\n\n# Кэш на диске контейнера: 10 МБ ключей в памяти (~80 000 ответов), до 200 МБ данных.\n# Не запрашивался 10 минут — удаляется.\nproxy_cache_path /var/cache/nginx/edge levels=1:2 keys_zone=edge:10m\n                 max_size=200m inactive=10m use_temp_path=off;\n\nupstream origin {\n    zone origin 64k;\n    server lb:80 resolve;\n    keepalive 32;\n}\n\nserver {\n    listen 80;\n\n    # Общие настройки проксирования для всех location\n    proxy_http_version 1.1;\n    proxy_set_header Connection \"\";\n    proxy_set_header Host $host;\n    proxy_set_header X-Real-IP $remote_addr;\n    proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;\n\n    # Каталог и статистика — одинаковые для всех пользователей, их кэшируем.\n    location ~ ^/(products|stats)(/|$) {\n        proxy_pass http://origin;\n\n        proxy_cache edge;\n        proxy_cache_key $request_method$request_uri;\n        # «Микрокэш»: 10 секунд. Цена/остаток на витрине отстают максимум на 10 с,\n        # зато популярный товар origin отдаёт 1 раз в 10 с, а не сотни раз\n        proxy_cache_valid 200 10s;\n        proxy_cache_valid 404 5s;\n\n        # Пришло 100 запросов за одним и тем же устаревшим ответом —\n        # к origin идёт только один, остальные ждут его (защита от «стада»)\n        proxy_cache_lock on;\n        proxy_cache_lock_timeout 2s;\n        # Пока ответ обновляется в фоне или origin упал — отдаём устаревшую копию\n        proxy_cache_use_stale error timeout updating http_500 http_502 http_503 http_504;\n        proxy_cache_background_update on;\n\n        # HIT / MISS / EXPIRED / STALE / UPDATING — видно в заголовках ответа\n        add_header X-Cache-Status $upstream_cache_status always;\n    }\n\n    # Всё остальное (заказы, /health, /docs) — без кэша\n    location / {\n        proxy_pass http://origin;\n    }\n}"
+   "text": "# Хранилище кэша: 20 МБ под ключи, до 200 МБ данных\nproxy_cache_path /var/cache/nginx/edge levels=1:2 keys_zone=edge:20m\n                 max_size=200m inactive=10m use_temp_path=off;\n\n# Сверх методички: DNS Docker. Если lb пересоздадут, он получит новый IP —\n# edge перечитывает адрес каждые 5 секунд, а не держит старый до перезапуска.\nresolver 127.0.0.11 valid=5s ipv6=off;\n\nupstream origin {\n    zone origin 64k;       # нужна для resolve\n    server lb:80 resolve;  # origin — наш балансировщик\n    keepalive 32;\n}\n\nserver {\n    listen 80;\n\n    # Статика отдаётся прямо с edge, до origin не доходит\n    location /static/ {\n        root /usr/share/nginx/html;\n        expires 7d;\n        add_header Cache-Control \"public, max-age=604800\";\n        add_header X-Cache-Status \"EDGE-STATIC\" always;\n    }\n\n    location = / {\n        root /usr/share/nginx/html/static;\n        try_files /index.html =404;\n    }\n\n    # Публичные GET-запросы каталога — кэшируем на 10 секунд\n    location ~ ^/(products|stats)(/|$) {\n        proxy_pass http://origin;\n        proxy_http_version 1.1;\n        proxy_set_header Connection \"\";\n        proxy_set_header Host $host;\n\n        proxy_cache edge;\n        proxy_cache_key $scheme$host$request_uri;\n        proxy_cache_methods GET HEAD;              # POST никогда не кэшируется\n        proxy_cache_valid 200 10s;\n        proxy_cache_valid 404 5s;\n        proxy_cache_lock on;                       # защита от cache stampede\n        proxy_cache_lock_timeout 2s;\n        proxy_cache_background_update on;\n        proxy_cache_use_stale error timeout updating http_500 http_502 http_503 http_504;\n\n        add_header X-Cache-Status $upstream_cache_status always;   # HIT / MISS / EXPIRED\n    }\n\n    # Всё остальное (заказы, admin, health) — без кэша\n    location / {\n        proxy_pass http://origin;\n        proxy_http_version 1.1;\n        proxy_set_header Connection \"\";\n        proxy_set_header Host $host;\n        add_header X-Cache-Status \"BYPASS\" always;\n    }\n}"
+  },
+  {
+   "type": "p",
+   "text": "Витрина (`edge/static/index.html` и `style.css`) показывает журнал запросов: кто ответил — edge, воркер, Redis (рисунок 2)."
+  },
+  {
+   "type": "figure",
+   "path": "shots/shop.png",
+   "caption": "Витрина «Мини-магазина» с журналом запросов",
+   "width_cm": 16
   },
   {
    "type": "h2",
@@ -136,23 +141,27 @@
   },
   {
    "type": "p",
-   "text": "Метка — шаблон маршрута (`/products/{product_id}`), а не реальный путь, иначе каждый из 200 000 товаров стал бы отдельным временным рядом. `/metrics` закрыт снаружи в `nginx/default.conf`."
+   "text": "Метка — шаблон маршрута (`/products/{product_id}`), а не реальный путь, иначе каждый из 200 000 товаров стал бы отдельным временным рядом:"
   },
   {
    "type": "code",
    "lang": "python",
    "path": "app/main.py",
-   "text": "# --- Метрики для Prometheus (лаб 8) ---\nREQUESTS = Counter(\"http_requests_total\", \"HTTP-запросы\",\n                   [\"method\", \"route\", \"status\"])\nLATENCY = Histogram(\"http_request_duration_seconds\", \"Время ответа\",\n                    [\"method\", \"route\"],\n                    buckets=(0.001, 0.0025, 0.005, 0.01, 0.025, 0.05, 0.1,\n                             0.25, 0.5, 1.0, 2.5, 5.0))\n\n\n@app.middleware(\"http\")\nasync def instance_and_metrics(request: Request, call_next):\n    start = time.perf_counter()\n    status = 500\n    try:\n        response = await call_next(request)\n        status = response.status_code\n        # К каждому ответу добавляем имя воркера\n        response.headers[\"X-Instance\"] = INSTANCE\n        return response\n    finally:\n        # Метка — шаблон маршрута (/products/{product_id}), а не реальный путь:\n        # иначе каждый id товара стал бы отдельным временным рядом\n        route = request.scope.get(\"route\")\n        path = route.path if route is not None else \"other\"\n        if path != \"/metrics\":\n            LATENCY.labels(request.method, path).observe(time.perf_counter() - start)\n            REQUESTS.labels(request.method, path, str(status)).inc()"
+   "text": "# --- Метрики для Prometheus (лаб 8) ---\nREQUESTS = Counter(\"app_requests_total\", \"Количество HTTP-запросов\",\n                   [\"method\", \"route\", \"status\"])\nLATENCY = Histogram(\"app_request_duration_seconds\", \"Время обработки запроса\",\n                    [\"method\", \"route\"],\n                    buckets=(0.005, 0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1, 2.5, 5))\nCACHE_RESULTS = Counter(\"app_cache_total\", \"Попадания и промахи кэша\", [\"result\"])\n\n\n@app.middleware(\"http\")\nasync def metrics_and_instance(request: Request, call_next):\n    start = time.perf_counter()\n    response = await call_next(request)\n    # Шаблон маршрута (/products/{product_id}), а не реальный путь —\n    # иначе у метрики будут сотни тысяч вариантов меток\n    route = request.scope.get(\"route\")\n    path = getattr(route, \"path\", \"unknown\")\n    if path != \"/metrics\":\n        LATENCY.labels(request.method, path).observe(time.perf_counter() - start)\n        REQUESTS.labels(request.method, path, str(response.status_code)).inc()\n        if \"X-Cache\" in response.headers:\n            CACHE_RESULTS.labels(response.headers[\"X-Cache\"].lower()).inc()\n    response.headers[\"X-Instance\"] = INSTANCE\n    return response\n\n\n@app.get(\"/metrics\", include_in_schema=False)\nasync def metrics():\n    return PlainTextResponse(generate_latest(), media_type=CONTENT_TYPE_LATEST)"
   },
   {
    "type": "h2",
-   "text": "Prometheus"
+   "text": "Prometheus и Grafana"
   },
   {
    "type": "code",
    "lang": "yaml",
    "path": "monitoring/prometheus.yml",
-   "text": "# Prometheus каждые 5 секунд опрашивает (scrape) /metrics всех сервисов\n# и хранит временные ряды. Интерфейс: http://localhost:9090 → Status → Targets.\nglobal:\n  scrape_interval: 5s\n  evaluation_interval: 5s\n\nscrape_configs:\n  - job_name: prometheus\n    static_configs:\n      - targets: [\"localhost:9090\"]\n\n  # Воркеры приложения: запросы, время ответа, кэш, CPU процесса\n  - job_name: app\n    static_configs:\n      - targets: [\"app1:8000\", \"app2:8000\", \"app3:8000\"]\n\n  # Обработчик очереди заказов\n  - job_name: consumer\n    static_configs:\n      - targets: [\"consumer:9100\"]\n\n  # Edge-кэш (CDN): соединения и запросы nginx\n  - job_name: edge\n    static_configs:\n      - targets: [\"nginx-exporter:9113\"]\n\n  # PostgreSQL: по экспортеру на каждый сервер\n  - job_name: postgres\n    static_configs:\n      - targets: [\"pg-exporter:9187\"]\n        labels: { db: primary }\n      - targets: [\"pg-exporter-r1:9187\"]\n        labels: { db: replica1 }\n      - targets: [\"pg-exporter-r2:9187\"]\n        labels: { db: replica2 }\n\n  # Redis Cluster: один экспортер опрашивает все 6 узлов (multi-target).\n  # Prometheus подставляет адрес узла в параметр ?target=...\n  - job_name: redis\n    metrics_path: /scrape\n    static_configs:\n      - targets:\n          - redis://redis1:6379\n          - redis://redis2:6379\n          - redis://redis3:6379\n          - redis://redis4:6379\n          - redis://redis5:6379\n          - redis://redis6:6379\n    relabel_configs:\n      - source_labels: [__address__]\n        target_label: __param_target\n      - source_labels: [__param_target]\n        target_label: instance\n      - target_label: __address__\n        replacement: redis-exporter:9121\n\n  # RabbitMQ: встроенный плагин rabbitmq_prometheus\n  - job_name: rabbitmq\n    static_configs:\n      - targets: [\"rabbitmq:15692\"]"
+   "text": "global:\n  scrape_interval: 5s\n\nscrape_configs:\n  - job_name: app\n    static_configs:\n      - targets: [\"app1:8000\", \"app2:8000\", \"app3:8000\"]\n  - job_name: nginx-lb\n    static_configs:\n      - targets: [\"nginx-exporter:9113\"]\n  - job_name: postgres\n    static_configs:\n      - targets: [\"postgres-exporter:9187\"]\n  - job_name: redis\n    static_configs:\n      - targets: [\"redis-exporter:9121\"]\n  - job_name: rabbitmq\n    static_configs:\n      - targets: [\"rabbitmq:15692\"]"
+  },
+  {
+   "type": "p",
+   "text": "Дашборд «Мини-магазин» (6 панелей методички и панель ошибок 5xx) сохранён в `monitoring/grafana/dashboards/shop.json` и подгружается при старте Grafana."
   },
   {
    "type": "h1",
@@ -161,7 +170,7 @@
   },
   {
    "type": "p",
-   "text": "Функциональные проверки выполнены скриптом `scripts/smoke.sh` на итоговом стенде (после лаб 8; `docker compose up -d --build`), последний прогон — 25.11.2026: пройдено 26 из 26. Нагрузочные замеры k6 сняты в момент сдачи каждой лабы и сохранены в `results/`. Результаты по лабе 8 — в таблице 3."
+   "text": "Пункты раздела «Проверка» методички автоматизированы скриптом `scripts/smoke.sh`. Скрипт запущен на итоговом стенде (`docker compose --profile monitoring up -d --build`) 01.12.2026: PASS=26 FAIL=0. Проверки этой лабораторной — в таблице 3."
   },
   {
    "type": "table",
@@ -176,52 +185,52 @@
    "rows": [
     [
      "T8.1",
-     "Повторный GET через edge — X-Cache-Status",
-     "HIT",
-     "HIT",
-     "пройден"
+     "витрина на /",
+     "как в методичке",
+     "совпадает",
+     "Пройден"
     ],
     [
      "T8.2",
-     "POST /orders — заголовков X-Cache-Status",
-     "0",
-     "0",
-     "пройден"
+     "статика EDGE-STATIC",
+     "как в методичке",
+     "совпадает",
+     "Пройден"
     ],
     [
      "T8.3",
-     "Цели Prometheus в состоянии up",
-     "16 / 16",
-     "16 / 16",
-     "пройден"
+     "повторный GET каталога HIT",
+     "как в методичке",
+     "совпадает",
+     "Пройден"
     ],
     [
      "T8.4",
-     "Метрика очереди с меткой queue=\"orders\"",
-     "1",
-     "1",
-     "пройден"
+     "заказ BYPASS",
+     "как в методичке",
+     "совпадает",
+     "Пройден"
     ],
     [
      "T8.5",
-     "Панелей в дашборде Grafana",
-     "21",
-     "21",
-     "пройден"
+     "все цели Prometheus UP",
+     "как в методичке",
+     "совпадает",
+     "Пройден"
     ],
     [
-     "T8.m",
-     "GET /metrics снаружи (через edge)",
-     "404",
-     "404",
-     "пройден"
+     "T8.6",
+     "дашборд Grafana (6+1 панелей)",
+     "как в методичке",
+     "совпадает",
+     "Пройден"
     ],
     [
      "T8.k6",
-     "Нагрузочный тест `k6/load.js` (до 50 VU, 70 с)",
-     "ошибок < 1%, p95 < 500 мс",
-     "ошибок 0,00%, p95 11,2 мс, 292,6 RPS",
-     "пройден"
+     "k6/load.js через edge",
+     "ошибок < 1%",
+     "0 из 20 651, p95 7,1 мс",
+     "Пройден"
     ]
    ]
   },
@@ -229,55 +238,63 @@
    "type": "code",
    "lang": "text",
    "path": "2 × GET http://localhost:8080/products/{новый id}",
-   "text": "HTTP/1.1 200 OK\nx-cache: MISS\nX-Cache-Status: MISS\n\nHTTP/1.1 200 OK\nx-cache: MISS\nX-Cache-Status: HIT"
+   "text": "HTTP/1.1 200 OK\nx-cache: MISS\nx-instance: app3\nX-Cache-Status: MISS\n\nHTTP/1.1 200 OK\nx-cache: MISS\nx-instance: app3\nX-Cache-Status: HIT"
   },
   {
    "type": "p",
-   "text": "Первый ответ — промах edge (MISS), второй отдан из edge (HIT) и до приложения не дошёл. Фрагмент метрик воркера app1:"
+   "text": "Первый ответ — промах edge (MISS), второй отдан из edge (HIT) и до приложения не дошёл: заголовок `x-cache` остался от сохранённого ответа. Статика и заказ:"
+  },
+  {
+   "type": "code",
+   "lang": "text",
+   "path": "GET /static/style.css; POST /orders",
+   "text": "HTTP/1.1 200 OK\nX-Cache-Status: EDGE-STATIC\n\nHTTP/1.1 202 Accepted\nX-Cache-Status: BYPASS"
   },
   {
    "type": "code",
    "lang": "text",
    "path": "app1: GET http://localhost:8000/metrics (фрагмент)",
-   "text": "cache_requests_total{result=\"miss\"} 3356.0\ncache_requests_total{result=\"hit\"} 1704.0\nhttp_requests_total{method=\"GET\",route=\"/products/{product_id}\",status=\"200\"} 4141.0\nhttp_request_duration_seconds_bucket{le=\"0.001\",method=\"GET\",route=\"/products/{product_id}\"} 1425.0\nhttp_request_duration_seconds_bucket{le=\"0.0025\",method=\"GET\",route=\"/products/{product_id}\"} 4065.0\nhttp_request_duration_seconds_bucket{le=\"0.005\",method=\"GET\",route=\"/products/{product_id}\"} 4136.0"
+   "text": "app_requests_total{method=\"GET\",route=\"/products/{product_id}\",status=\"200\"} 10261.0\napp_request_duration_seconds_bucket{le=\"0.005\",method=\"GET\",route=\"/products/{product_id}\"} 10150.0\napp_cache_total{result=\"hit\"} 4565.0\napp_cache_total{result=\"miss\"} 10066.0"
   },
   {
    "type": "p",
-   "text": "Все цели Prometheus в состоянии up (рисунок 2)."
+   "text": "Все 7 целей Prometheus в состоянии UP (рисунок 3)."
   },
   {
    "type": "figure",
-   "path": "../img/prometheus-targets.png",
-   "caption": "Prometheus → Status → Targets",
+   "path": "shots/prometheus-targets.png",
+   "caption": "Prometheus → Status → Target health",
+   "width_cm": 15
+  },
+  {
+   "type": "p",
+   "text": "Дашборд Grafana во время нагрузочного теста `load.js` и всплеска заказов `orders.js` (рисунок 4): трафик по маршрутам, p95, нагрузка по воркерам, доля попаданий в кэш, очередь RabbitMQ, соединения PostgreSQL, ошибки 5xx."
+  },
+  {
+   "type": "figure",
+   "path": "shots/grafana.png",
+   "caption": "Дашборд «Мини-магазин» в Grafana",
    "width_cm": 16
   },
   {
    "type": "p",
-   "text": "Дашборд «Мини-магазин» в Grafana во время нагрузочного теста (рисунки 3 и 4)."
-  },
-  {
-   "type": "figure",
-   "path": "../img/grafana-app.png",
-   "caption": "Grafana: запросы, время ответа и CPU воркеров",
-   "width_cm": 16
-  },
-  {
-   "type": "figure",
-   "path": "../img/grafana-cache-queue.png",
-   "caption": "Grafana: кэш Redis и очередь заказов",
-   "width_cm": 16
+   "text": "Итоговый замер load.js (01.12.2026, `results/lab8_k6.txt`) и максимальная загрузка контейнеров:"
   },
   {
    "type": "code",
    "lang": "text",
    "path": "docker compose run --rm k6 run /scripts/load.js",
-   "text": "метрика                      avg       med     p(95)\nhttp_req_duration         2.14ms  436.05µs   11.18ms\nname:list               505.47µs  388.08µs   698.7µs\nname:order               15.73ms   14.58ms   23.24ms\nname:product              1.56ms  441.43µs    5.17ms\nname:search               5.71ms    5.89ms     8.7ms\nname:top                446.25µs  388.51µs  660.19µs\nhttp_req_failed       0.00% 0 out of 20506\nhttp_reqs             20506 292.58264/s"
+   "text": "http_req_duration..............: avg=1.51ms   min=160.97µs med=307.42µs max=45.23ms  p(90)=3.73ms   p(95)=7.11ms\n{ name:list }................: avg=313.99µs min=161.93µs med=288.24µs max=3.28ms   p(90)=407.08µs p(95)=471.3µs\n{ name:order }...............: avg=14.99ms  min=10.92ms  med=14.17ms  max=45.23ms  p(90)=19.26ms  p(95)=21.52ms\n{ name:product }.............: avg=1.1ms    min=173.35µs med=312.96µs max=15.88ms  p(90)=3.67ms   p(95)=3.95ms\n{ name:search }..............: avg=448.71µs min=193.09µs med=296.33µs max=7.54ms   p(90)=448.11µs p(95)=647.08µs\n{ name:top }.................: avg=305.39µs min=160.97µs med=288.01µs max=2.43ms   p(90)=396.71µs p(95)=457.9µs\nhttp_req_failed................: 0.00%  0 out of 20651\nhttp_reqs......................: 20651  294.754084/s"
   },
   {
    "type": "code",
    "lang": "text",
-   "path": "docker stats",
-   "text": "shop-nginx-exporter-1 0.28% 7.066MiB / 32MiB\nshop-edge-1 19.17% 38.47MiB / 128MiB\nshop-lb-1 5.06% 11.93MiB / 64MiB\nshop-grafana-1 0.18% 92.69MiB / 256MiB\nshop-app2-1 15.77% 60.82MiB / 200MiB\nshop-app1-1 15.81% 60.79MiB / 200MiB\nshop-prometheus-1 1.25% 48.14MiB / 256MiB\nshop-pg-exporter-r1-1 0.64% 7.293MiB / 48MiB\nshop-pg-exporter-1 0.00% 7.676MiB / 48MiB\nshop-consumer-1 3.15% 29.65MiB / 128MiB\nshop-pg-exporter-r2-1 0.00% 7.852MiB / 48MiB\nshop-app3-1 15.34% 60.94MiB / 200MiB\nshop-redis-exporter-1 1.75% 10.69MiB / 32MiB\nshop-rabbitmq-1 7.37% 139.4MiB / 384MiB\nshop-postgres-r1-1 5.37% 163.8MiB / 384MiB\nshop-postgres-r2-1 10.12% 163.7MiB / 384MiB\nshop-pgbouncer-1 3.75% 8.48MiB / 64MiB\nshop-postgres-1 5.62% 365MiB / 512MiB\nshop-redis4-1 1.07% 7.234MiB / 96MiB\nshop-redis5-1 0.77% 6.961MiB / 96MiB\nshop-redis6-1 0.60% 7.625MiB / 96MiB\nshop-redis1-1 5.11% 6.984MiB / 96MiB\nshop-redis3-1 4.32% 7.02MiB / 96MiB\nshop-redis2-1 4.40% 7.402MiB / 96MiB"
+   "path": "docker stats: максимум CPU за тест, % (100% = 1 ядро)",
+   "text": "shop-rabbitmq-1               181.3\nshop-k6-run-3ec140bb261a       22.4\nshop-app2-1                    13.3\nshop-app3-1                    12.7\nshop-edge-1                    12.6\nshop-app1-1                    12.5\nshop-pg-primary-1              10.3\nshop-pg-replica2-1              9.6\nshop-pg-replica1-1              8.2\nshop-pgbouncer-1                6.5\nshop-lb-1                       4.1\nshop-consumer-1                 3.4"
+  },
+  {
+   "type": "p",
+   "text": "Высокий CPU у rabbitmq — не нагрузка: healthcheck из методички (`rabbitmq-diagnostics -q ping` раз в 10 с) запускает отдельную Erlang-VM. Без него rabbitmq занимает единицы процентов."
   },
   {
    "type": "h1",
@@ -286,16 +303,17 @@
   },
   {
    "type": "p",
-   "text": "Итоговый журнал замеров за весь практикум — в таблице 4 и на рисунке 5."
+   "text": "Журнал замеров по лабам 1–8 приведён в таблице 4, динамика p95 — на рисунке 5. Строки 1–7 журнала сняты в ноябре на первой версии проекта; 01.12.2026 проект сверен с полной методичкой (имена сервисов, код, конфигурации), строка 8 и опыты с отказами сняты заново на итоговом стенде."
   },
   {
    "type": "table",
-   "caption": "Итоговый журнал замеров (k6/load.js)",
+   "caption": "Журнал замеров (k6/load.js)",
    "header": [
     "Лаб",
     "RPS",
     "p95, мс",
     "Ошибки, %",
+    "p95 search, мс",
     "p95 order, мс",
     "Узкое место"
    ],
@@ -305,6 +323,7 @@
      "238,6",
      "168,4",
      "0,00",
+     "19,4",
      "235,2",
      "postgres (до 800% CPU)"
     ],
@@ -313,6 +332,7 @@
      "240,3",
      "204,7",
      "0,00",
+     "13,0",
      "216,8",
      "postgres (до 780% CPU)"
     ],
@@ -321,14 +341,16 @@
      "266,3",
      "204,6",
      "0,00",
+     "7,3",
      "209,9",
-     "воркеры app (до 32% при лимите 50%)"
+     "воркеры app (до 32% при лимите 50%); postgres 30%"
     ],
     [
      "4",
      "261,6",
      "205,8",
      "0,00",
+     "14,1",
      "220,6",
      "воркеры app (до 39% при лимите 50%)"
     ],
@@ -337,6 +359,7 @@
      "289,2",
      "10,5",
      "0,00",
+     "9,3",
      "39,3",
      "воркеры app (~33%), postgres ~32%"
     ],
@@ -345,24 +368,27 @@
      "287,9",
      "12,7",
      "0,00",
+     "10,4",
      "24,9",
-     "воркеры app (~32%), primary ~5%"
+     "воркеры app (~32%); primary ~5%"
     ],
     [
      "7",
      "288,6",
      "12,1",
      "0,00",
+     "8,9",
      "28,0",
-     "воркеры app (~32%), БД почти не нагружены"
+     "воркеры app (~32%); БД почти не нагружены"
     ],
     [
      "8",
-     "292,6",
-     "11,2",
+     "294,8",
+     "7,1",
      "0,00",
-     "23,2",
-     "нет: edge ~19%, воркеры ~16%"
+     "0,65",
+     "21,5",
+     "нет: воркеры ~13%, edge ~13%; упёрлись в сам тест"
     ]
    ]
   },
@@ -374,7 +400,7 @@
   },
   {
    "type": "p",
-   "text": "Edge-кэш принял ~60% запросов, CPU воркеров упал вдвое (32% → 16%), медиана ответа — 0,44 мс. За практикум p95 снизился с 168,4 до 11,2 мс, p95 заказа — с 235,2 до 23,2 мс при нуле ошибок. RPS ограничен самим тестом; стресс-тест лабы 7 показал 667 RPS."
+   "text": "За практикум p95 снизился с 168,4 до 7,1 мс, p95 заказа — с 235,2 до 21,5 мс, при этом CPU воркеров упал до ~13% при лимите 50%: тест больше не находит узкого места. RPS ограничен профилем load.js (~300)."
   },
   {
    "type": "h1",
@@ -383,23 +409,47 @@
   },
   {
    "type": "p",
-   "text": "**Как работает edge-кэш?** `edge/default.conf`: nginx перед балансировщиком кэширует ответы каталога на 10 с («микрокэш»). `proxy_cache_lock` — за устаревшим ответом к origin идёт один запрос, а не сто. `proxy_cache_use_stale` — если origin упал, отдаётся старая копия. Заголовок `X-Cache-Status: HIT/MISS`. Edge принял на себя ~60% запросов, CPU воркеров упал вдвое."
+   "text": "**1. Edge-кэш и Redis.** Edge кэширует готовые HTTP-ответы целиком, до балансировщика и Python: HIT вообще не доходит до приложения. Redis кэширует данные внутри приложения: запрос проходит edge → lb → app, но не идёт в базу. Уровни: статика и повторные GET каталога за 10 с — на edge; промахи edge по карточкам/спискам/топу — в Redis; поиск, промахи Redis — в репликах; заказы — в primary и RabbitMQ."
   },
   {
    "type": "p",
-   "text": "**Минусы CDN-кэша?** Данные могут отставать на TTL (остаток товара — до 10 с). Инвалидацию из приложения (удаление ключа при заказе) edge не видит — у настоящих CDN для этого есть purge API. Персональные данные (заказы, корзина) кэшировать нельзя, поэтому кэшируются только `/products` и `/stats`."
+   "text": "**2. proxy_cache_valid для настоящего магазина.** Для каталога и карточек — 30–60 с плюс purge при изменении цены/остатка; для статики с хэшем в имени — год. Нельзя кэшировать на edge персональное и меняющее состояние: корзину, заказы, профиль, ответы с `Set-Cookie`/`Authorization`, POST."
   },
   {
    "type": "p",
-   "text": "**Как устроен мониторинг?** Приложение отдаёт метрики на `/metrics` (счётчик запросов, гистограмма времени ответа по маршрутам, попадания в кэш). Экспортеры переводят статистику PostgreSQL, Redis, nginx в формат Prometheus, у RabbitMQ встроенный плагин. Prometheus опрашивает всех раз в 5 с, Grafana рисует дашборд «Мини-магазин»."
+   "text": "**3. Старый style.css.** Браузер закэшировал файл (`expires 7d`) и не спрашивает сервер до истечения срока. Решение — fingerprinting: сборщик кладёт хэш содержимого в имя (`style.a1b2c3.css`), HTML ссылается на новое имя, и меняется URL — кэш браузера и CDN не мешает, а сами файлы можно кэшировать «навсегда»."
   },
   {
    "type": "p",
-   "text": "**Почему p95 считают из гистограммы, а не храня все времена?** Гистограмма — это счётчики по корзинам (≤5 мс, ≤10 мс…). Их можно складывать между воркерами и по времени, а `histogram_quantile` оценивает перцентиль. Хранить каждое значение слишком дорого."
+   "text": "**4. Шаблон маршрута в метрике.** Каждое уникальное значение метки — отдельный временной ряд. С реальным путём было бы 200 000 рядов только для карточек (взрыв кардинальности): Prometheus тратит память, запросы тормозят. Шаблон `/products/{product_id}` — один ряд."
   },
   {
    "type": "p",
-   "text": "**Почему метка — шаблон маршрута, а не путь?** `/products/{product_id}` вместо `/products/123`: иначе каждый товар стал бы отдельным временным рядом (200 000 рядов — «взрыв кардинальности»)."
+   "text": "**5. Четыре золотых сигнала.** Задержка (latency) — панель p95 времени ответа; трафик — RPS по маршрутам; ошибки — доля 5xx; насыщение (saturation) — соединения PgBouncer/БД, очередь RabbitMQ, память Redis. Плюс панель попаданий в кэш (`monitoring/grafana/dashboards/shop.json`)."
+  },
+  {
+   "type": "p",
+   "text": "**Итоговый вопрос.**"
+  },
+  {
+   "type": "p",
+   "text": "**Три изменения с наибольшим приростом:**"
+  },
+  {
+   "type": "list",
+   "items": [
+    "**Очередь RabbitMQ (Лаб 5)**: общий p95 205 → 11 мс, p95 заказа 210 → 25–40 мс — оплата ушла из запроса пользователя.",
+    "**Кэш Redis (Лаб 3)**: CPU базы ~780% → ~30% — повторяющиеся чтения перестали доходить до БД.",
+    "**Индексы (Лаб 7)**: p95 списка 35 → 9,5 мс, поиска 15 → 3,6 мс, CPU реплик ~284% → ~26% — запросы стали дешёвыми сами по себе."
+   ]
+  },
+  {
+   "type": "p",
+   "text": "RPS в `load.js` почти не растёт (~240–300): его ограничивает сам тест (`sleep`), прогресс виден по p95 и CPU."
+  },
+  {
+   "type": "p",
+   "text": "**Единые точки отказа:** pg-primary (без автоматического failover — запись невозможна), PgBouncer (один), lb и edge (по одному nginx), RabbitMQ (один узел), consumer (один экземпляр, но очередь его дождётся), а также сам хост Docker."
   },
   {
    "type": "h1",
@@ -408,7 +458,7 @@
   },
   {
    "type": "p",
-   "text": "Добавлены edge-кэш с микрокэшем 10 с и полный мониторинг: метрики приложения и consumer, экспортеры PostgreSQL, Redis и nginx, Prometheus и дашборд Grafana. Проверено: повторные запросы каталога отдаются edge (HIT), заказы не кэшируются, все 16 целей Prometheus доступны. Ограничения: edge не видит инвалидацию из приложения (остаток на витрине отстаёт до 10 с), PgBouncer и edge работают в одном экземпляре."
+   "text": "Добавлены edge-кэш с микрокэшем 10 с и мониторинг: метрики приложения, экспортеры PostgreSQL, Redis и nginx, Prometheus и дашборд Grafana. Проверено: повторные запросы каталога отдаёт edge, заказы его минуют, все цели Prometheus доступны. Итоговая система обрабатывает тестовую нагрузку с p95 7,1 мс без ошибок; единые точки отказа — primary PostgreSQL, PgBouncer, lb, edge и RabbitMQ в одном экземпляре."
   }
  ]
 }

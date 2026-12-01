@@ -19,7 +19,7 @@
   },
   {
    "type": "p",
-   "text": "Снять нагрузку с PostgreSQL кэшированием в Redis по схеме cache-aside: повторные чтения каталога и статистики отдавать из памяти, а при изменении данных удалять устаревшие ключи."
+   "text": "Снять с PostgreSQL повторяющиеся запросы на чтение: хранить часто запрашиваемые данные в Redis по схеме cache-aside, а при изменении данных удалять устаревшие ключи."
   },
   {
    "type": "h1",
@@ -44,31 +44,31 @@
      "product:{id}",
      "карточка товара",
      "60 с",
-     "удаление при заказе"
+     "удаление после заказа"
     ],
     [
-     "list:{cat}:{limit}:{offset}",
+     "products:cat:{cat}:{limit}:{offset}",
      "список категории",
      "30 с",
-     "по TTL"
+     "только TTL"
     ],
     [
-     "stats:top",
+     "stats:top-products",
      "топ продаж за неделю",
      "30 с",
-     "по TTL"
+     "только TTL"
     ],
     [
-     "search:{q}:{limit}",
-     "результаты поиска",
-     "60 с",
-     "по TTL"
+     "—",
+     "поиск",
+     "не кэшируется",
+     "запросы почти всегда уникальны"
     ]
    ]
   },
   {
    "type": "p",
-   "text": "Кэш — ускоритель, а не хранилище: при недоступности Redis приложение работает напрямую с БД. Поэтому в Redis отключено сохранение на диск, задан `maxmemory 64mb` и политика `allkeys-lru`."
+   "text": "Кэш — ускоритель, а не хранилище: при недоступности Redis приложение работает напрямую с БД. Переменная `CACHE_ENABLED=0` выключает кэш для сравнения замеров."
   },
   {
    "type": "h1",
@@ -95,13 +95,13 @@
   },
   {
    "type": "p",
-   "text": "Все ошибки Redis перехватываются: при сбое `get` возвращает `None`, и запрос идёт в БД. Тип `Decimal` и даты из asyncpg сериализуются в JSON отдельной функцией:"
+   "text": "Класс `Cache` перехватывает все ошибки Redis: при сбое `get` возвращает `None`, и запрос идёт в БД. Тип `Decimal` и даты из asyncpg сериализуются в JSON функцией `_default`:"
   },
   {
    "type": "code",
    "lang": "python",
-   "path": "app/cache.py (тег lab-3)",
-   "text": "def _default(value):\n    # asyncpg возвращает Decimal и datetime — JSON их не знает\n    if isinstance(value, decimal.Decimal):\n        return float(value)\n    if isinstance(value, (datetime.datetime, datetime.date)):\n        return value.isoformat()\n    raise TypeError(f\"не сериализуется: {type(value)}\")\n\n\nasync def init() -> None:\n    global _client\n    _client = redis.from_url(REDIS_URL, decode_responses=True,\n                             socket_timeout=0.5, socket_connect_timeout=0.5)\n\n\nasync def close() -> None:\n    if _client is not None:\n        await _client.aclose()\n\n\nasync def get(key: str):\n    \"\"\"Значение из кэша или None (нет ключа или Redis недоступен).\"\"\"\n    try:\n        raw = await _client.get(key)\n    except Exception as exc:  # noqa: BLE001\n        log.warning(\"redis get %s: %s\", key, exc)\n        return None\n    return None if raw is None else json.loads(raw)\n\n\nasync def set(key: str, value, ttl: int | None = None) -> None:\n    try:\n        await _client.set(key, json.dumps(value, default=_default, ensure_ascii=False),\n                          ex=ttl or CACHE_TTL)\n    except Exception as exc:  # noqa: BLE001\n        log.warning(\"redis set %s: %s\", key, exc)\n\n\nasync def delete(key: str) -> None:\n    try:\n        await _client.delete(key)\n    except Exception as exc:  # noqa: BLE001\n        log.warning(\"redis delete %s: %s\", key, exc)\n\n\nasync def ping() -> bool:\n    try:\n        return bool(await _client.ping())\n    except Exception:  # noqa: BLE001\n        return False"
+   "path": "app/cache.py",
+   "text": "\"\"\"Кэш в Redis по схеме Cache-Aside.\"\"\"\nimport json\nfrom datetime import date, datetime\nfrom decimal import Decimal\n\n\ndef _default(obj):\n    # json не умеет сериализовать Decimal и datetime — помогаем ему\n    if isinstance(obj, Decimal):\n        return float(obj)\n    if isinstance(obj, (datetime, date)):\n        return obj.isoformat()\n    raise TypeError(f\"Не могу сериализовать {type(obj)}\")\n\n\nclass Cache:\n    def __init__(self, client, enabled: bool = True):\n        self.r = client\n        self.enabled = enabled\n\n    async def get(self, key: str):\n        if not self.enabled:\n            return None\n        try:\n            raw = await self.r.get(key)\n        except Exception:\n            return None            # Redis недоступен — работаем без кэша\n        return json.loads(raw) if raw is not None else None\n\n    async def set(self, key: str, value, ttl: int):\n        if not self.enabled:\n            return\n        try:\n            await self.r.set(key, json.dumps(value, default=_default), ex=ttl)\n        except Exception:\n            pass\n\n    async def delete(self, *keys: str):\n        if not self.enabled:\n            return\n        try:\n            for k in keys:         # по одному: важно для Redis Cluster (лабораторная 4)\n                await self.r.delete(k)\n        except Exception:\n            pass"
   },
   {
    "type": "h2",
@@ -109,23 +109,23 @@
   },
   {
    "type": "p",
-   "text": "Карточка товара сначала ищется в кэше; при промахе читается из БД и кладётся в кэш на 60 с. Заголовок `X-Cache: HIT/MISS` показывает источник ответа:"
+   "text": "Список категории: ключ включает все параметры запроса, иначе вторая страница отдавалась бы из кэша первой. Заголовок `X-Cache: HIT/MISS` показывает источник ответа:"
   },
   {
    "type": "code",
    "lang": "python",
-   "path": "app/main.py (тег lab-3)",
-   "text": "@app.get(\"/products/{product_id}\")\nasync def get_product(product_id: int, response: Response):\n    key = f\"product:{product_id}\"\n    if (cached := await cache.get(key)) is not None:\n        response.headers[\"X-Cache\"] = \"HIT\"\n        return cached\n    # $1 — параметр запроса. Никогда не вставляйте значения в SQL\n    # через f-строки — это SQL-инъекция.\n    row = await app.state.db.fetchrow(\n        \"\"\"SELECT p.id, p.name, p.description, p.price, p.stock, c.name AS category\n           FROM products p JOIN categories c ON c.id = p.category_id\n           WHERE p.id = $1\"\"\",\n        product_id,\n    )\n    if row is None:\n        raise HTTPException(404, \"Товар не найден\")\n    result = dict(row)\n    await cache.set(key, result, ttl=60)\n    response.headers[\"X-Cache\"] = \"MISS\"\n    return result"
+   "path": "app/main.py",
+   "text": "@app.get(\"/products\")\nasync def list_products(response: Response,\n                        category_id: int = Query(1, ge=1),\n                        limit: int = Query(20, ge=1, le=100),\n                        offset: int = Query(0, ge=0, le=10000)):\n    \"\"\"Товары категории, сначала самые дорогие.\"\"\"\n    # Ключ зависит от ВСЕХ параметров: без offset вторая страница\n    # отдавала бы из кэша первую\n    key = f\"products:cat:{category_id}:{limit}:{offset}\"\n    cached = await app.state.cache.get(key)\n    if cached is not None:\n        response.headers[\"X-Cache\"] = \"HIT\"\n        return cached\n    rows = await app.state.db.read.fetch(\n        \"\"\"SELECT id, name, price, stock FROM products\n           WHERE category_id = $1\n           ORDER BY price DESC\n           LIMIT $2 OFFSET $3\"\"\",\n        category_id, limit, offset,\n    )\n    data = [dict(r) for r in rows]\n    await app.state.cache.set(key, data, TTL_LIST)\n    response.headers[\"X-Cache\"] = \"MISS\"\n    return data"
   },
   {
    "type": "p",
-   "text": "После заказа остаток товара изменился, поэтому ключ карточки удаляется (инвалидация):"
+   "text": "После заказа остаток изменился, поэтому ключ карточки удаляется (инвалидация, фрагмент `create_order`):"
   },
   {
    "type": "code",
    "lang": "python",
-   "path": "app/main.py (тег lab-3)",
-   "text": "    # Инвалидация: остаток товара изменился — старая карточка в кэше неверна\n    await cache.delete(f\"product:{order.product_id}\")\n    return dict(row)"
+   "path": "app/main.py",
+   "text": "    # Остаток товара изменился — удаляем устаревшую карточку\n    await app.state.cache.delete(f\"product:{order.product_id}\")"
   },
   {
    "type": "h1",
@@ -134,7 +134,7 @@
   },
   {
    "type": "p",
-   "text": "Функциональные проверки выполнены скриптом `scripts/smoke.sh` на итоговом стенде (после лаб 8; `docker compose up -d --build`), последний прогон — 25.11.2026: пройдено 26 из 26. Нагрузочные замеры k6 сняты в момент сдачи каждой лабы и сохранены в `results/`. Результаты по лабе 3 — в таблице 2."
+   "text": "Пункты раздела «Проверка» методички автоматизированы скриптом `scripts/smoke.sh`. Скрипт запущен на итоговом стенде (`docker compose --profile monitoring up -d --build`) 01.12.2026: PASS=26 FAIL=0. Проверки этой лабораторной — в таблице 2."
   },
   {
    "type": "table",
@@ -149,36 +149,40 @@
    "rows": [
     [
      "T3.1",
-     "Повторный GET /products/77 — заголовок X-Cache",
-     "HIT",
-     "HIT",
-     "пройден"
+     "первый запрос MISS",
+     "как в методичке",
+     "совпадает",
+     "Пройден"
     ],
     [
      "T3.2",
-     "GET /products/{id} нового товара",
-     "X-Cache: MISS",
-     "MISS",
-     "пройден"
+     "повторный запрос HIT",
+     "как в методичке",
+     "совпадает",
+     "Пройден"
     ],
     [
-     "T3.k6",
-     "Нагрузочный тест `k6/load.js` (до 50 VU, 70 с)",
-     "ошибок < 1%, p95 < 500 мс",
-     "ошибок 0,00%, p95 204,6 мс, 266,3 RPS",
-     "пройден"
+     "T3.3",
+     "ключ с TTL в Redis",
+     "как в методичке",
+     "совпадает",
+     "Пройден"
     ]
    ]
   },
   {
    "type": "p",
-   "text": "Первый и повторный запрос карточки (запрос к `lb` напрямую, порт 8081, минуя edge-кэш лабы 8):"
+   "text": "Первый и повторный запрос карточки напрямую к воркеру (минуя edge-кэш лабы 8) и оставшееся время жизни ключа:"
   },
   {
    "type": "code",
    "lang": "text",
-   "path": "curl -si localhost:8081/products/1234 (дважды)",
-   "text": "HTTP/1.1 200 OK\nx-cache: MISS\nX-Upstream: 172.18.0.21:8000\n\nHTTP/1.1 200 OK\nx-cache: HIT\nX-Upstream: 172.18.0.22:8000"
+   "path": "app1: 2 × GET /products/{id}; redis-cli TTL",
+   "text": "GET /products/44063 -> 200 X-Cache: MISS\nGET /products/44063 -> 200 X-Cache: HIT\nTTL product:44063 = 59"
+  },
+  {
+   "type": "p",
+   "text": "Замер первой версии (`results/lab3_k6.txt`) и загрузка контейнеров:"
   },
   {
    "type": "code",
@@ -198,6 +202,10 @@
    "numbered": true
   },
   {
+   "type": "p",
+   "text": "Журнал замеров по лабам 1–3 приведён в таблице 3, динамика p95 — на рисунке 2. Строки 1–7 журнала сняты в ноябре на первой версии проекта; 01.12.2026 проект сверен с полной методичкой (имена сервисов, код, конфигурации), строка 8 и опыты с отказами сняты заново на итоговом стенде."
+  },
+  {
    "type": "table",
    "caption": "Журнал замеров (k6/load.js)",
    "header": [
@@ -205,6 +213,7 @@
     "RPS",
     "p95, мс",
     "Ошибки, %",
+    "p95 search, мс",
     "p95 order, мс",
     "Узкое место"
    ],
@@ -214,6 +223,7 @@
      "238,6",
      "168,4",
      "0,00",
+     "19,4",
      "235,2",
      "postgres (до 800% CPU)"
     ],
@@ -222,6 +232,7 @@
      "240,3",
      "204,7",
      "0,00",
+     "13,0",
      "216,8",
      "postgres (до 780% CPU)"
     ],
@@ -230,8 +241,9 @@
      "266,3",
      "204,6",
      "0,00",
+     "7,3",
      "209,9",
-     "воркеры app (до 32% при лимите 50%)"
+     "воркеры app (до 32% при лимите 50%); postgres 30%"
     ]
    ]
   },
@@ -243,7 +255,7 @@
   },
   {
    "type": "p",
-   "text": "Как видно из таблицы 3 и рисунка 2, RPS вырос до 266,3, а CPU PostgreSQL упал с ~780% до 7–30%. p95 остался около 205 мс: его держит заказ, синхронно ожидающий «шлюз» 0,2 с — это решается в лабе 5. Узкое место сместилось на воркеры приложения."
+   "text": "RPS вырос до 266,3, а CPU PostgreSQL упал с ~780% до 7–30%. p95 остался около 205 мс: его держит заказ, синхронно ожидающий шлюз 0,2 с (исправляется в лабе 5)."
   },
   {
    "type": "h1",
@@ -252,23 +264,23 @@
   },
   {
    "type": "p",
-   "text": "**Что такое cache-aside?** Приложение само управляет кэшем: ищет ключ в Redis → если нет (MISS), читает из БД и кладёт в Redis с TTL → при изменении данных удаляет ключ. Код — `app/cache.py` и обработчики в `app/main.py`. Заголовок ответа `X-Cache: HIT/MISS` показывает, откуда ответ."
+   "text": "**1. Какие запросы ускорились?** Карточка товара, список категории и топ продаж — их ответы кэшируются (`product:{id}` 60 с, `products:cat:…` 30 с, `stats:top-products` 30 с). Не ускорились поиск (не кэшируется: запросов бесконечно много, попаданий почти не будет) и заказ (запись, тогда ещё ждал «шлюз» 0,2 с — p95 заказа остался ~210 мс)."
   },
   {
    "type": "p",
-   "text": "**Зачем TTL и как выбран?** TTL ограничивает, насколько устаревшими могут быть данные, и не даёт кэшу хранить ненужное вечно. Карточка товара — 60 с (плюс удаление при заказе), список категории и топ продаж — 30 с (отставание на полминуты допустимо), поиск — 60 с."
+   "text": "**2. Доля попаданий.** Считается метрикой `app_cache_total{result=\"hit|miss\"}`. 80% просмотров приходятся на 1000 «горячих» товаров: их ключи почти всегда живы, промахи дают только редкие товары из «хвоста» (199 000 товаров, каждый — разовый MISS). Чем сильнее перекос популярности, тем выше доля попаданий. CPU базы упал с ~780% до ~30%. В итоговой схеме (Лаб 8) у приложения ~31% попаданий (7 570 HIT / 17 024 MISS): повторы горячих товаров теперь забирает edge, до Redis доходит в основном «хвост»."
   },
   {
    "type": "p",
-   "text": "**Что такое инвалидация?** Удаление ключа, когда данные в БД изменились. После заказа удаляем `product:{id}`: остаток изменился, следующий запрос возьмёт свежие данные из БД. Списки не инвалидируем, их «лечит» короткий TTL."
+   "text": "**3. Старый stock в списке до 30 с.** Для каталога приемлемо: точный остаток проверяется при заказе (`FOR UPDATE`), список — витрина. Исправить: при заказе удалять и ключи списка категории (у нас удаляется только `product:{id}`), либо уменьшить TTL, либо хранить остаток отдельным ключом и обновлять его при заказе."
   },
   {
    "type": "p",
-   "text": "**Что будет, если Redis упадёт?** Магазин продолжит работать, только медленнее: все ошибки Redis перехватываются, запрос идёт в БД. Кэш — ускоритель, а не хранилище. Поэтому в Redis отключено сохранение на диск, а `maxmemory` + `allkeys-lru` вытесняет редко читаемые ключи."
+   "text": "**4. Cache stampede.** Когда истёк TTL популярного ключа, все одновременные запросы получают MISS и разом идут в базу: 50 пользователей → 50 одинаковых тяжёлых агрегаций `top-products`. Защита: блокировка (первый строит, остальные ждут или получают старое значение), фоновое обновление до истечения TTL, случайный разброс TTL. На edge эту роль играет `proxy_cache_lock` (Лаб 8)."
   },
   {
    "type": "p",
-   "text": "**Почему вырос RPS и упал CPU postgres?** 80% просмотров приходится на 1000 «горячих» товаров, они почти всегда в кэше. CPU postgres упал с ~780% до 30%."
+   "text": "**5. Почему отдельный Redis, а не словарь Python.** Словарь у каждого из трёх воркеров свой: три копии, втрое больше промахов, и инвалидация на одном воркере не видна другим. Память воркера ограничена (200 МБ), а при перезапуске кэш пропадает. Общий Redis один на всех."
   },
   {
    "type": "h1",
@@ -277,7 +289,7 @@
   },
   {
    "type": "p",
-   "text": "Реализован кэш cache-aside в Redis с TTL по видам данных и инвалидацией карточки при заказе. Проверено: повторный запрос отдаётся из кэша (HIT), после заказа — снова из БД (MISS). Нагрузка на PostgreSQL снизилась более чем в 20 раз, узкое место переместилось на воркеры. Ограничение: один экземпляр Redis — единая точка отказа кэша (решается в лабе 4)."
+   "text": "Реализован кэш cache-aside в Redis с TTL по видам данных и инвалидацией карточки при заказе. Проверено: первый запрос — MISS, повторный — HIT, ключ живёт не дольше 60 с. Нагрузка на базу упала в десятки раз; остаток в списках может отставать на TTL — это осознанный компромисс."
   }
  ]
 }

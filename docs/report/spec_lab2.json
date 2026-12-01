@@ -19,7 +19,7 @@
   },
   {
    "type": "p",
-   "text": "Запустить три экземпляра приложения «Мини-магазина» за балансировщиком Nginx (горизонтальное масштабирование) и проверить, что система переживает падение одного воркера под нагрузкой. Код приложения не меняется."
+   "text": "Запустить три экземпляра приложения за балансировщиком Nginx (горизонтальное масштабирование) и проверить, что система переживает падение одного из них. Код приложения не меняется."
   },
   {
    "type": "h1",
@@ -28,7 +28,7 @@
   },
   {
    "type": "p",
-   "text": "Масштабировать можно только stateless-приложение: следующий запрос пользователя может попасть на другой воркер. Наше приложение всё хранит в БД, поэтому подходит. Принятые решения — в таблице 1."
+   "text": "Масштабировать можно только stateless-приложение: следующий запрос пользователя может попасть на другой воркер. Наше приложение всё хранит в БД, поэтому подходит. Решения по балансировке — в таблице 1."
   },
   {
    "type": "table",
@@ -40,29 +40,29 @@
    ],
    "rows": [
     [
-     "Распределение запросов",
+     "Распределение",
      "least_conn",
-     "запросы разной длины: 3 мс и 200 мс"
+     "запросы разные по времени: карточка 3 мс, заказ 200 мс"
     ],
     [
-     "Падение воркера",
+     "Отказ воркера",
      "max_fails=3 fail_timeout=10s",
-     "исключить упавший на 10 с"
+     "упавший воркер исключается на 10 с"
     ],
     [
      "Повтор запроса",
-     "proxy_next_upstream (только GET)",
-     "POST повторять нельзя — двойной заказ"
+     "proxy_next_upstream error timeout 502 503",
+     "GET повторяется на другом воркере, POST — нет"
     ],
     [
-     "Накладные расходы",
+     "Смена IP контейнера",
+     "resolver + zone + resolve",
+     "nginx следит за новым адресом пересозданного воркера"
+    ],
+    [
+     "Соединения",
      "keepalive 32",
-     "не открывать TCP на каждый запрос"
-    ],
-    [
-     "Три одинаковых сервиса",
-     "YAML-якорь &app",
-     "одна копия настроек"
+     "не открывать TCP-соединение на каждый запрос"
     ]
    ]
   },
@@ -77,7 +77,7 @@
   },
   {
    "type": "p",
-   "text": "Сервис `app` заменён тремя воркерами `app1`–`app3`; наружу открыт только балансировщик `lb` на порту 8080 (рисунок 1)."
+   "text": "Сервис `app` заменён тремя воркерами `app1`–`app3`; запросы распределяет балансировщик `lb` (рисунок 1). В итоговой схеме (лаба 8) перед ним стоит edge, порт 8080 открыт у edge."
   },
   {
    "type": "figure",
@@ -92,12 +92,12 @@
   {
    "type": "code",
    "lang": "nginx",
-   "path": "nginx/default.conf (тег lab-2)",
-   "text": "# Группа серверов-воркеров\nupstream app_backend {\n    least_conn;    # новый запрос — тому, кто меньше занят\n    # После 3 ошибок сервер исключается на 10 секунд\n    server app1:8000 max_fails=3 fail_timeout=10s;\n    server app2:8000 max_fails=3 fail_timeout=10s;\n    server app3:8000 max_fails=3 fail_timeout=10s;\n    # Держим соединения к воркерам открытыми\n    keepalive 32;\n}\n\nserver {\n    listen 80;\n\n    location = /nginx-health {\n        access_log off;\n        return 200 \"ok\\n\";\n    }\n\n    location / {\n        proxy_pass http://app_backend;\n        proxy_http_version 1.1;          # нужно для keepalive\n        proxy_set_header Connection \"\";\n\n        # Передаём воркеру данные о реальном клиенте\n        proxy_set_header Host $host;\n        proxy_set_header X-Real-IP $remote_addr;\n        proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;\n\n        # Воркер упал — повторить запрос на другом\n        # (POST не повторяется: иначе можно создать заказ дважды)\n        proxy_next_upstream error timeout http_502 http_503;\n        proxy_connect_timeout 2s;\n        proxy_read_timeout 30s;\n\n        # Для наглядности: адрес воркера, обработавшего запрос\n        add_header X-Upstream $upstream_addr always;\n    }\n}"
+   "path": "nginx/default.conf",
+   "text": "# DNS Docker. Контейнер после пересоздания получает новый IP —\n# nginx перечитывает адреса воркеров каждые 5 секунд.\nresolver 127.0.0.11 valid=5s ipv6=off;\n\n# Группа серверов-воркеров\nupstream app_backend {\n    # Общая память для всех процессов nginx: единые счётчики соединений\n    # и ошибок (без неё у каждого процесса своя очередь) + нужна для resolve\n    zone app_backend 64k;\n    least_conn;    # новый запрос — тому, кто меньше занят\n    # После 3 ошибок сервер исключается на 10 секунд;\n    # resolve — следить за сменой IP контейнера\n    server app1:8000 max_fails=3 fail_timeout=10s resolve;\n    server app2:8000 max_fails=3 fail_timeout=10s resolve;\n    server app3:8000 max_fails=3 fail_timeout=10s resolve;\n    # Держим соединения к воркерам открытыми\n    keepalive 32;\n}\n\nserver {\n    listen 80;\n\n    location = /nginx-health {\n        access_log off;\n        return 200 \"ok\\n\";\n    }\n\n    # Метрики воркеров читает только Prometheus напрямую (app1:8000/metrics)\n    location = /metrics {\n        return 404;\n    }\n\n    # Лаб 8: статистика nginx для Prometheus (nginx-exporter)\n    location = /stub_status {\n        stub_status;\n        access_log off;\n        allow 172.16.0.0/12;     # только изнутри сети Docker\n        deny all;\n    }\n\n    location / {\n        proxy_pass http://app_backend;\n        proxy_http_version 1.1;          # нужно для keepalive\n        proxy_set_header Connection \"\";\n\n        # Передаём воркеру данные о реальном клиенте\n        proxy_set_header Host $host;\n        proxy_set_header X-Real-IP $remote_addr;\n        proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;\n\n        # Воркер упал — повторить запрос на другом\n        # (POST не повторяется: иначе можно создать заказ дважды)\n        proxy_next_upstream error timeout http_502 http_503;\n        proxy_connect_timeout 2s;\n        proxy_read_timeout 30s;\n\n        # Для наглядности: адрес воркера, обработавшего запрос\n        add_header X-Upstream $upstream_addr always;\n    }\n}"
   },
   {
    "type": "p",
-   "text": "Заголовок `X-Upstream` показывает, какой воркер обработал запрос. В итоговой версии (лаб 4) конфигурация дополнена `zone` + `resolve` + `resolver 127.0.0.11`: без них nginx запоминал IP воркеров при старте и после пересоздания контейнера отвечал 502."
+   "text": "Блок `stub_status` добавлен в лабе 8 для nginx-exporter. Строки `resolver`, `zone` и `resolve` — сверх методички: без них после пересоздания воркеров nginx обращался к старым IP и отвечал 502."
   },
   {
    "type": "h2",
@@ -105,13 +105,19 @@
   },
   {
    "type": "p",
-   "text": "Общие настройки воркера вынесены в якорь `&app`, у каждого воркера свой `INSTANCE_NAME`; k6 теперь обращается к `http://lb`:"
+   "text": "Общие настройки воркера вынесены в YAML-якорь `&app`, у каждого воркера свой `INSTANCE_NAME`:"
   },
   {
    "type": "code",
    "lang": "yaml",
-   "path": "docker-compose.yml (тег lab-2)",
-   "text": "# Общий шаблон воркера (якорь &app). Блоки x-... Docker игнорирует.\nx-app: &app\n  build: ./app\n  environment: &app-env\n    # ВНИМАНИЕ: хост базы — postgres (имя сервиса), а не localhost\n    DATABASE_URL: postgresql://shop:shop@postgres:5432/shop\n  depends_on:\n    postgres:\n      condition: service_healthy   # стартовать, когда база готова\n  mem_limit: 200m\n  cpus: 0.5                        # имитируем слабый сервер — пол-ядра\n  restart: on-failure\n\nservices:\n  postgres:\n    image: postgres:16-alpine\n    environment:\n      POSTGRES_USER: shop\n      POSTGRES_PASSWORD: shop\n      POSTGRES_DB: shop\n    ports:\n      - \"5432:5432\"          # чтобы приложение на компьютере могло подключиться\n    volumes:\n      - pgdata:/var/lib/postgresql/data              # данные БД переживут перезапуск\n      - ./db/init:/docker-entrypoint-initdb.d:ro     # схема и тестовые данные\n    shm_size: 256m\n    mem_limit: 512m\n    healthcheck:\n      # база готова, когда отвечает по TCP (после загрузки данных)\n      test: [\"CMD-SHELL\", \"pg_isready -h 127.0.0.1 -U shop -d shop\"]\n      interval: 5s\n      timeout: 3s\n      retries: 30\n      start_period: 30s\n\n  # Три одинаковых воркера. Порт наружу не открываем — доступ только через lb.\n  app1:\n    <<: *app\n    environment: { <<: *app-env, INSTANCE_NAME: app1 }\n\n  app2:\n    <<: *app\n    environment: { <<: *app-env, INSTANCE_NAME: app2 }\n\n  app3:\n    <<: *app\n    environment: { <<: *app-env, INSTANCE_NAME: app3 }\n\n  # Балансировщик нагрузки\n  lb:\n    image: nginx:1.27-alpine\n    volumes:\n      - ./nginx/default.conf:/etc/nginx/conf.d/default.conf:ro\n    ports:\n      - \"8080:80\"\n    depends_on: [app1, app2, app3]\n    mem_limit: 64m"
+   "path": "docker-compose.yml",
+   "text": "# Шаблон воркера приложения (якорь &app). Блоки x-... Docker игнорирует.\nx-app: &app\n  build: ./app\n  environment: &app-env\n    # Все подключения к БД — через PgBouncer (лаб 7)\n    DATABASE_URL: postgresql://shop:shop@pgbouncer:6432/shop_rw\n    DATABASE_READ_URLS: postgresql://shop:shop@pgbouncer:6432/shop_ro1,postgresql://shop:shop@pgbouncer:6432/shop_ro2\n    DB_STATEMENT_CACHE_SIZE: \"0\"    # обязательно для pool_mode=transaction\n    DB_POOL_MAX: \"20\"               # соединения к PgBouncer дешёвые\n    REDIS_URL: redis://172.30.0.11:6379\n    CACHE_ENABLED: ${CACHE_ENABLED:-1}     # 1 — кэш включён (можно переопределить при запуске)\n    RABBITMQ_URL: amqp://shop:shop@rabbitmq:5672/\n  depends_on:\n    pg-primary:\n      condition: service_healthy\n    pg-replica1:\n      condition: service_healthy\n    pg-replica2:\n      condition: service_healthy\n    redis-init:\n      condition: service_completed_successfully\n    rabbitmq:\n      condition: service_healthy\n    pgbouncer:\n      condition: service_started\n  mem_limit: 200m\n  cpus: 0.5                # имитируем слабый сервер — пол-ядра\n  restart: on-failure\n  networks: [backend]"
+  },
+  {
+   "type": "code",
+   "lang": "yaml",
+   "path": "docker-compose.yml",
+   "text": "  # ---------- Приложение: 3 воркера за балансировщиком (лаб 2) ----------\n  app1:\n    <<: *app\n    environment: { <<: *app-env, INSTANCE_NAME: app1 }\n  app2:\n    <<: *app\n    environment: { <<: *app-env, INSTANCE_NAME: app2 }\n  app3:\n    <<: *app\n    environment: { <<: *app-env, INSTANCE_NAME: app3 }\n\n  lb:\n    image: nginx:1.27-alpine\n    volumes:\n      - ./nginx/default.conf:/etc/nginx/conf.d/default.conf:ro\n    # ports убраны в лаб 8: весь трафик идёт через edge\n    depends_on: [app1, app2, app3]\n    mem_limit: 64m\n    networks: [backend]"
   },
   {
    "type": "h1",
@@ -120,7 +126,7 @@
   },
   {
    "type": "p",
-   "text": "Функциональные проверки выполнены скриптом `scripts/smoke.sh` на итоговом стенде (после лаб 8; `docker compose up -d --build`), последний прогон — 25.11.2026: пройдено 26 из 26. Нагрузочные замеры k6 сняты в момент сдачи каждой лабы и сохранены в `results/`. Результаты по лабе 2 — в таблице 2."
+   "text": "Пункты раздела «Проверка» методички автоматизированы скриптом `scripts/smoke.sh`. Скрипт запущен на итоговом стенде (`docker compose --profile monitoring up -d --build`) 01.12.2026: PASS=26 FAIL=0. Проверки этой лабораторной — в таблице 2."
   },
   {
    "type": "table",
@@ -135,61 +141,43 @@
    "rows": [
     [
      "T2.1",
-     "9 запросов к / — значения поля instance",
-     "app1 app2 app3",
-     "app1 app2 app3",
-     "пройден"
-    ],
-    [
-     "T2.2",
-     "GET /metrics снаружи (через lb)",
-     "404",
-     "404",
-     "пройден"
+     "по очереди app1, app2, app3",
+     "как в методичке",
+     "совпадает",
+     "Пройден"
     ],
     [
      "T2.f",
-     "docker compose stop app2 под нагрузкой, через 20 с start",
-     "сайт отвечает",
-     "0 ошибок из 16 774",
-     "пройден"
-    ],
-    [
-     "T2.k6",
-     "Нагрузочный тест `k6/load.js` (до 50 VU, 70 с)",
-     "ошибок < 1%, p95 < 500 мс",
-     "ошибок 0,00%, p95 204,7 мс, 240,3 RPS",
-     "пройден"
+     "docker compose stop app2 под нагрузкой",
+     "0 ошибок",
+     "0 из 20 562",
+     "Пройден"
     ]
    ]
   },
   {
    "type": "p",
-   "text": "Запросы к главной странице по очереди обрабатывают разные воркеры:"
+   "text": "Запросы `GET /health` по очереди обрабатывают разные воркеры (поле `instance`):"
   },
   {
    "type": "code",
-   "lang": "text",
-   "path": "6 × GET http://localhost:8080/",
-   "text": "{\"service\":\"mini-shop\",\"instance\":\"app1\"}\n{\"service\":\"mini-shop\",\"instance\":\"app2\"}\n{\"service\":\"mini-shop\",\"instance\":\"app3\"}\n{\"service\":\"mini-shop\",\"instance\":\"app1\"}\n{\"service\":\"mini-shop\",\"instance\":\"app2\"}\n{\"service\":\"mini-shop\",\"instance\":\"app3\"}"
+   "lang": "json",
+   "path": "6 × GET http://localhost:8080/health",
+   "text": "{\"status\":\"ok\",\"instance\":\"app1\"}\n{\"status\":\"ok\",\"instance\":\"app2\"}\n{\"status\":\"ok\",\"instance\":\"app3\"}\n{\"status\":\"ok\",\"instance\":\"app1\"}\n{\"status\":\"ok\",\"instance\":\"app2\"}\n{\"status\":\"ok\",\"instance\":\"app3\"}"
   },
   {
    "type": "p",
-   "text": "Опыт с отказом (`results/lab2_failover_k6.txt`): через ~22 с после старта теста выполнен `docker compose stop app2`, ещё через 20 с — `start`. k6 не зафиксировал ни одной ошибки:"
+   "text": "Опыт с отказом (`results/lab2_failover_k6.txt`, 01.12.2026): через 20 с после старта `load.js` выполнен `docker compose stop app2`, ещё через 20 с — `start`. Ошибок нет: uvicorn дорабатывает начатые запросы, а Nginx повторяет GET на другом воркере и исключает app2 на 10 секунд."
   },
   {
    "type": "code",
    "lang": "text",
    "path": "k6 во время остановки app2",
-   "text": "метрика                      avg       med     p(95)\nhttp_req_duration        24.99ms    3.93ms  204.73ms\nname:list                19.58ms   15.91ms   35.16ms\nname:order              211.34ms  207.12ms  218.69ms\nname:product              3.97ms    2.35ms    8.49ms\nname:search               6.54ms    5.02ms   14.59ms\nname:top                 80.13ms   68.35ms  155.51ms\nhttp_req_failed       0.00% 0 out of 16774\nhttp_reqs             16774 239.568634/s"
+   "text": "http_req_duration..............: avg=1.91ms   min=152.16µs med=350.67µs max=2s       p(90)=4.12ms   p(95)=11.2ms\n{ name:list }................: avg=445.64µs min=163.01µs med=327.62µs max=77.18ms  p(90)=493.81µs p(95)=583.93µs\n{ name:order }...............: avg=19.42ms  min=10.91ms  med=16.89ms  max=153.62ms p(90)=27.43ms  p(95)=34.67ms\n{ name:product }.............: avg=1.22ms   min=152.16µs med=355.15µs max=99.24ms  p(90)=3.97ms   p(95)=4.62ms\n{ name:search }..............: avg=2.54ms   min=188.73µs med=359.08µs max=2s       p(90)=801.53µs p(95)=1.41ms\n{ name:top }.................: avg=440.44µs min=160.83µs med=325.64µs max=80.41ms  p(90)=473µs    p(95)=539.41µs\nhttp_req_failed................: 0.00%  0 out of 20562\nhttp_reqs......................: 20562  293.346687/s"
   },
   {
    "type": "p",
-   "text": "Ошибок нет, потому что uvicorn по сигналу остановки дорабатывает начатые запросы, а Nginx повторяет GET на другом воркере и исключает app2 на 10 секунд."
-  },
-  {
-   "type": "p",
-   "text": "Замер без остановок и загрузка контейнеров:"
+   "text": "Замер без остановок (первая версия, `results/lab2_k6.txt`) и загрузка контейнеров:"
   },
   {
    "type": "code",
@@ -210,7 +198,7 @@
   },
   {
    "type": "p",
-   "text": "Сравнение с лабой 1 — в таблице 3 и на рисунке 2."
+   "text": "Журнал замеров по лабам 1–2 приведён в таблице 3, динамика p95 — на рисунке 2. Строки 1–7 журнала сняты в ноябре на первой версии проекта; 01.12.2026 проект сверен с полной методичкой (имена сервисов, код, конфигурации), строка 8 и опыты с отказами сняты заново на итоговом стенде."
   },
   {
    "type": "table",
@@ -220,6 +208,7 @@
     "RPS",
     "p95, мс",
     "Ошибки, %",
+    "p95 search, мс",
     "p95 order, мс",
     "Узкое место"
    ],
@@ -229,6 +218,7 @@
      "238,6",
      "168,4",
      "0,00",
+     "19,4",
      "235,2",
      "postgres (до 800% CPU)"
     ],
@@ -237,6 +227,7 @@
      "240,3",
      "204,7",
      "0,00",
+     "13,0",
      "216,8",
      "postgres (до 780% CPU)"
     ]
@@ -250,7 +241,7 @@
   },
   {
    "type": "p",
-   "text": "RPS почти не изменился (238,6 → 240,3): его ограничивает сам тест (~30 VU, пауза 0,1 с после каждого запроса). Нагрузка на воркер упала с 50% до ~21% CPU — появился запас. Узкое место по-прежнему PostgreSQL."
+   "text": "RPS почти не изменился (238,6 → 240,3): его ограничивает сам тест (~30 VU, пауза 0,1 с после каждого запроса). Нагрузка на воркер упала с 50% до ~21% CPU — появился запас; узкое место — база."
   },
   {
    "type": "h1",
@@ -259,27 +250,27 @@
   },
   {
    "type": "p",
-   "text": "**1. Рост RPS.** У нас RPS почти не изменился (238 → 240). Тест сам ограничивает поток: в среднем ~30 VU, и каждый после запроса спит 0,1 с, поэтому больше ~245 RPS он не даст. При этом нагрузка на воркер упала с 50% до ~21% CPU, то есть запас появился. Втрое RPS не растёт и в общем случае: общая база одна, она и есть узкое место, плюс накладные расходы балансировщика. Узкое место — по-прежнему postgres."
+   "text": "**1. Рост RPS.** RPS почти не изменился (238 → 240): тест сам ограничивает поток (~30 VU, после запроса `sleep(0.1)`), больше ~300 RPS он не даст. Нагрузка на воркер при этом упала с 50% до ~21% CPU — появился запас. Втрое RPS не растёт и в общем случае: база одна, она и есть узкое место, плюс накладные расходы балансировщика. Узкое место — по-прежнему база."
   },
   {
    "type": "p",
-   "text": "**2. least_conn.** Запросы у нас очень разные по времени: карточка товара — 3 мс, заказ — 200 мс, топ — 80 мс. Round-robin раздаёт запросы по очереди и может навалить несколько долгих на один воркер. least_conn отдаёт новый запрос тому, у кого меньше активных, и нагрузка выравнивается."
+   "text": "**2. least_conn.** Запросы очень разные по времени: карточка — 3 мс, заказ (до Лаб 5) — 200 мс, топ — 80 мс. Round-robin раздаёт по очереди и может навалить несколько долгих на один воркер. least_conn отдаёт запрос тому, у кого меньше активных."
   },
   {
    "type": "p",
-   "text": "**3. Почему POST не повторяется.** POST создаёт заказ. Если воркер упал после записи в базу, но до ответа, повтор на другом воркере создаст второй заказ и второй раз спишет товар. GET безопасно повторять: он ничего не меняет."
+   "text": "**3. Почему POST не повторяется.** POST не идемпотентен: если воркер упал после записи в базу, но до ответа, повтор создаст второй заказ и второй раз спишет товар. GET безопасно повторять."
   },
   {
    "type": "p",
-   "text": "**4. Корзина в переменной Python.** У каждого воркера своя память, а следующий запрос пользователя может попасть на другой воркер: корзина «пропадёт» или будет разной. При перезапуске воркера она исчезнет совсем. Решение — хранить состояние вне процесса: в БД или в Redis (Лаб 3), а клиенту отдавать только идентификатор сессии."
+   "text": "**4. Корзина в переменной Python.** У каждого воркера своя память, следующий запрос может попасть на другой воркер — корзина «пропадёт». При перезапуске воркера она исчезнет совсем. Решение — хранить состояние вне процесса (Redis или БД), клиенту отдавать только идентификатор сессии."
   },
   {
    "type": "p",
-   "text": "**5. Единая точка отказа.** База PostgreSQL (одна) и сам балансировщик Nginx (один). Упадёт любой из них — магазин недоступен. Реплики БД появятся в Лаб 6."
+   "text": "**5. Единая точка отказа.** База (одна) и сам балансировщик `lb` (один)."
   },
   {
    "type": "p",
-   "text": "Опыт с отказом: при `docker compose stop app2` под нагрузкой k6 показал 0 ошибок. uvicorn по сигналу остановки дорабатывает начатые запросы, а Nginx (`proxy_next_upstream`) повторяет GET на другом воркере и после ошибок исключает app2 на 10 секунд."
+   "text": "Опыт: `docker compose stop app2` под нагрузкой — 0 ошибок (`results/lab2_failover_k6.txt`): uvicorn дорабатывает начатые запросы, nginx повторяет GET на другом воркере."
   },
   {
    "type": "h1",
@@ -288,7 +279,7 @@
   },
   {
    "type": "p",
-   "text": "Приложение масштабировано до трёх воркеров за Nginx с алгоритмом least_conn. Проверено, что запросы распределяются по всем воркерам, а остановка одного под нагрузкой не даёт ни одной ошибки. Пропускная способность не выросла, так как упирается в нагрузочный тест и в базу данных; единые точки отказа — база и сам балансировщик."
+   "text": "Приложение масштабировано до трёх воркеров за Nginx с алгоритмом least_conn. Проверено, что запросы распределяются по всем воркерам, а остановка одного под нагрузкой проходит без ошибок. RPS упирается в профиль теста, узким местом осталась единственная база данных."
   }
  ]
 }
