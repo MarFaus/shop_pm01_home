@@ -1,3 +1,7 @@
+// Лаба 5: всплеск заказов. 30 пользователей без остановки создают заказы,
+// а мы смотрим в RabbitMQ (http://localhost:15672), как растёт и разбирается очередь.
+// API принимает заказы быстрее, чем consumer их оплачивает (~50/с) — разница копится в очереди.
+// Запуск: docker compose run --rm k6 run /scripts/orders.js
 import http from 'k6/http';
 import { check, sleep } from 'k6';
 

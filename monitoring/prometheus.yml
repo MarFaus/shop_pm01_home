@@ -1,19 +1,27 @@
+# Prometheus сам ходит за метриками (pull) ко всем целям ниже.
+# Проверить, что все цели живы: http://localhost:9090/targets — должно быть 7 из 7 UP.
 global:
+  # Как часто опрашивать цели
   scrape_interval: 5s
 
 scrape_configs:
+  # Метрики самого приложения: /metrics каждого воркера (main.py)
   - job_name: app
     static_configs:
       - targets: ["app1:8000", "app2:8000", "app3:8000"]
+  # Балансировщик: nginx-exporter читает stub_status у lb
   - job_name: nginx-lb
     static_configs:
       - targets: ["nginx-exporter:9113"]
+  # PostgreSQL primary: соединения, транзакции
   - job_name: postgres
     static_configs:
       - targets: ["postgres-exporter:9187"]
+  # Redis Cluster: память, команды, ключи
   - job_name: redis
     static_configs:
       - targets: ["redis-exporter:9121"]
+  # У RabbitMQ экспортер встроен (плагин rabbitmq_prometheus)
   - job_name: rabbitmq
     static_configs:
       - targets: ["rabbitmq:15692"]

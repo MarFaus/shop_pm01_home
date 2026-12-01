@@ -1,4 +1,10 @@
-"""Consumer: забирает заказы из очереди и проводит оплату."""
+"""Consumer: забирает заказы из очереди и проводит оплату.
+
+Отдельный процесс (сервис ``consumer`` в docker-compose) на том же образе,
+что и API. Оплата имитируется паузой PAYMENT_DELAY_SEC (0,2 с).
+Скорость одного consumer ≈ CONSUMER_PREFETCH / PAYMENT_DELAY_SEC,
+то есть 10 / 0,2 = ~50 заказов в секунду.
+"""
 import asyncio
 import json
 import os
@@ -20,6 +26,16 @@ _tasks = set()   # ссылки на запущенные задачи
 
 
 async def handle(db, message):
+    """Обрабатывает одно сообщение: «оплачивает» заказ и отмечает его в БД.
+
+    Подтверждение (ack) уходит только после записи в БД: если процесс упадёт
+    раньше, RabbitMQ отдаст сообщение снова, а идемпотентный UPDATE
+    не даст обработать заказ дважды.
+
+    Args:
+        db: Пул соединений asyncpg с primary (через PgBouncer).
+        message: Сообщение aio-pika с телом ``{"order_id": …}``.
+    """
     # process(): успех — ack, исключение — сообщение вернётся в очередь
     async with message.process(requeue=True):
         order_id = json.loads(message.body)["order_id"]
@@ -36,6 +52,12 @@ async def handle(db, message):
 
 
 async def safe_handle(db, message):
+    """Вызывает handle и пишет ошибку в лог, не роняя весь consumer.
+
+    Args:
+        db: Пул соединений с БД.
+        message: Сообщение из очереди.
+    """
     try:
         await handle(db, message)
     except Exception as e:
@@ -43,7 +65,12 @@ async def safe_handle(db, message):
 
 
 async def main():
-    db = await asyncpg.create_pool(DATABASE_URL, min_size=1, max_size=PREFETCH,
+    """Подключается к БД и очереди и бесконечно разбирает сообщения.
+
+    ``prefetch_count`` ограничивает число неподтверждённых сообщений:
+    больше PREFETCH заказов одновременно в работе не будет.
+    """
+    db =await asyncpg.create_pool(DATABASE_URL, min_size=1, max_size=PREFETCH,
                                    statement_cache_size=STATEMENT_CACHE)
     connection, channel, queue = await mq.connect()
     await channel.set_qos(prefetch_count=PREFETCH)

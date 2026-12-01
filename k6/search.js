@@ -1,3 +1,7 @@
+// Лаба 7: нагрузка только на «тяжёлые» запросы — поиск и список категории.
+// Запускаем дважды: до индексов и после `psql -f /sql/indexes.sql`, сравниваем p95.
+// Кэш здесь мешает, поэтому поиск не кэшируется, а у списка случайный offset.
+// Запуск: docker compose run --rm k6 run /scripts/search.js
 import http from 'k6/http';
 import { sleep } from 'k6';
 

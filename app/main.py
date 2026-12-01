@@ -1,4 +1,13 @@
-"""Мини-магазин: FastAPI + PostgreSQL."""
+"""Мини-магазин: REST API на FastAPI.
+
+Это один воркер приложения. В итоговой схеме таких воркеров три (app1–app3),
+перед ними стоят балансировщик lb и edge-кэш. Что где лежит:
+
+* товары и заказы — PostgreSQL (запись в primary, чтение с реплик, см. db.py);
+* горячие ответы каталога — Redis Cluster (cache-aside, см. cache.py);
+* оплата заказа — асинхронно через очередь RabbitMQ (см. mq.py и consumer.py);
+* метрики для Prometheus — на /metrics.
+"""
 import os
 import socket
 import time
@@ -28,7 +37,17 @@ INSTANCE = os.getenv("INSTANCE_NAME") or socket.gethostname()
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
-    # Выполняется при старте приложения: пулы БД, кэш, очередь
+    """Открывает соединения при старте воркера и закрывает их при остановке.
+
+    Всё, что дорого создавать на каждый запрос (пулы БД, клиент Redis,
+    канал RabbitMQ), создаётся один раз и хранится в ``app.state``.
+
+    Args:
+        app: Экземпляр приложения FastAPI.
+
+    Yields:
+        None: Управление FastAPI на всё время работы воркера.
+    """
     app.state.db = Database()
     await app.state.db.connect()
     # Достаточно ОДНОГО узла — остальные клиент узнает от него сам
@@ -57,6 +76,18 @@ CACHE_RESULTS = Counter("app_cache_total", "Попадания и промахи
 
 @app.middleware("http")
 async def metrics_and_instance(request: Request, call_next):
+    """Считает метрики каждого запроса и подписывает ответ именем воркера.
+
+    Заголовок ``X-Instance`` показывает, какой из трёх воркеров ответил:
+    по нему видно, как балансировщик раздаёт запросы.
+
+    Args:
+        request: Входящий HTTP-запрос.
+        call_next: Следующий обработчик в цепочке FastAPI.
+
+    Returns:
+        Response: Ответ обработчика с добавленным заголовком ``X-Instance``.
+    """
     start = time.perf_counter()
     response = await call_next(request)
     # Шаблон маршрута (/products/{product_id}), а не реальный путь —
@@ -74,21 +105,49 @@ async def metrics_and_instance(request: Request, call_next):
 
 @app.get("/metrics", include_in_schema=False)
 async def metrics():
+    """Отдаёт метрики воркера в текстовом формате Prometheus.
+
+    Returns:
+        PlainTextResponse: Текущие значения всех счётчиков и гистограмм.
+    """
     return PlainTextResponse(generate_latest(), media_type=CONTENT_TYPE_LATEST)
 
 
 class OrderIn(BaseModel):
+    """Тело запроса POST /orders.
+
+    Pydantic сам проверяет значения: товар — положительный номер,
+    количество — от 1 до 100. Иначе клиент получит 422.
+
+    Attributes:
+        product_id: Номер товара.
+        quantity: Сколько штук купить (по умолчанию 1).
+    """
+
     product_id: int = Field(gt=0)
     quantity: int = Field(default=1, gt=0, le=100)
 
 
 @app.get("/")
 async def index():
+    """Короткий ответ «кто я»: имя сервиса и воркера.
+
+    Returns:
+        dict: ``service`` и ``instance``.
+    """
     return {"service": "mini-shop", "instance": INSTANCE}
 
 
 @app.get("/health")
 async def health():
+    """Проверка живости: primary, обе реплики и Redis отвечают.
+
+    Если любой из них недоступен, запрос упадёт с ошибкой 500 —
+    так сразу видно, что воркер не в порядке.
+
+    Returns:
+        dict: ``status: ok`` и имя воркера.
+    """
     await app.state.db.write.fetchval("SELECT 1")
     for pool in app.state.db.reads:
         await pool.fetchval("SELECT 1")
@@ -98,7 +157,14 @@ async def health():
 
 @app.get("/admin/cache-node/{product_id}")
 async def cache_node(product_id: int):
-    """На каком узле кластера лежит ключ товара."""
+    """Показывает, на каком узле Redis Cluster лежит ключ товара (лаба 4).
+
+    Args:
+        product_id: Номер товара; ключ кэша — ``product:{product_id}``.
+
+    Returns:
+        dict: Ключ, номер слота (0–16383), адрес узла и есть ли ключ в кэше.
+    """
     key = f"product:{product_id}"
     rc = app.state.redis
     node = rc.get_node_from_key(key)
@@ -115,7 +181,19 @@ async def cache_node(product_id: int):
 @app.get("/products/search")
 async def search_products(q: str = Query(min_length=2, max_length=50),
                           limit: int = Query(20, ge=1, le=100)):
-    # Поиск не кэшируем: запросы почти всегда уникальные
+    """Ищет товары по подстроке в названии.
+
+    Без индекса это полный перебор 200 000 строк; в лабе 7 его ускоряет
+    GIN-индекс по триграммам. Поиск не кэшируем: запросы почти всегда разные,
+    попаданий в кэш почти не было бы.
+
+    Args:
+        q: Искомая подстрока, 2–50 символов.
+        limit: Сколько товаров вернуть, 1–100.
+
+    Returns:
+        list[dict]: Найденные товары (id, name, price).
+    """
     rows = await app.state.db.read.fetch(
         "SELECT id, name, price FROM products WHERE name ILIKE $1 LIMIT $2",
         f"%{q}%", limit,
@@ -128,7 +206,21 @@ async def list_products(response: Response,
                         category_id: int = Query(1, ge=1),
                         limit: int = Query(20, ge=1, le=100),
                         offset: int = Query(0, ge=0, le=10000)):
-    """Товары категории, сначала самые дорогие."""
+    """Возвращает страницу товаров категории, сначала самые дорогие.
+
+    Ответ кэшируется на 30 секунд. После заказа остаток в списке может
+    отставать на это время — для витрины это допустимо, точный остаток
+    проверяется при оформлении заказа.
+
+    Args:
+        response: Ответ, в который пишется заголовок ``X-Cache: HIT/MISS``.
+        category_id: Номер категории (1–50).
+        limit: Размер страницы, 1–100.
+        offset: Сдвиг от начала списка, не больше 10 000.
+
+    Returns:
+        list[dict]: Товары (id, name, price, stock).
+    """
     # Ключ зависит от ВСЕХ параметров: без offset вторая страница
     # отдавала бы из кэша первую
     key = f"products:cat:{category_id}:{limit}:{offset}"
@@ -151,6 +243,21 @@ async def list_products(response: Response,
 
 @app.get("/products/{product_id}")
 async def get_product(product_id: int, response: Response):
+    """Возвращает карточку товара по схеме cache-aside.
+
+    Сначала ищем в Redis; если нет — читаем с реплики и кладём в кэш
+    на 60 секунд. После заказа ключ удаляется (см. create_order).
+
+    Args:
+        product_id: Номер товара.
+        response: Ответ, в который пишется заголовок ``X-Cache: HIT/MISS``.
+
+    Returns:
+        dict: Товар с названием категории.
+
+    Raises:
+        HTTPException: 404, если такого товара нет.
+    """
     key = f"product:{product_id}"
     cached = await app.state.cache.get(key)          # 1. ищем в кэше
     if cached is not None:
@@ -176,7 +283,18 @@ async def get_product(product_id: int, response: Response):
 
 @app.get("/stats/top-products")
 async def top_products(response: Response):
-    """Топ-10 продаваемых товаров за неделю — «тяжёлый» запрос."""
+    """Топ-10 самых продаваемых товаров за последние 7 дней.
+
+    Самый «тяжёлый» запрос магазина: агрегация по 500 000 заказов.
+    Поэтому результат кэшируется на 30 секунд, а в лабе 7 для него
+    добавлен индекс ``orders (created_at) INCLUDE (product_id, quantity)``.
+
+    Args:
+        response: Ответ, в который пишется заголовок ``X-Cache: HIT/MISS``.
+
+    Returns:
+        list[dict]: Товары (id, name) и количество проданных штук.
+    """
     key = "stats:top-products"
     cached = await app.state.cache.get(key)
     if cached is not None:
@@ -201,6 +319,20 @@ async def top_products(response: Response):
 
 @app.post("/orders", status_code=202)        # 202 Accepted — «принято в обработку»
 async def create_order(order: OrderIn):
+    """Принимает заказ: резервирует товар и ставит оплату в очередь.
+
+    Покупатель не ждёт оплату (0,2 с): заказ сохраняется со статусом
+    ``pending``, ответ уходит сразу, а оплату проводит consumer.
+
+    Args:
+        order: Номер товара и количество.
+
+    Returns:
+        dict: Созданный заказ со статусом ``pending`` (HTTP 202).
+
+    Raises:
+        HTTPException: 404 — товара нет; 409 — на складе меньше, чем просят.
+    """
     async with app.state.db.write.acquire() as conn:
         async with conn.transaction():
             # FOR UPDATE блокирует строку: два покупателя не купят один товар
@@ -232,6 +364,17 @@ async def create_order(order: OrderIn):
 # Сделайте сами (лаб 1): заказ по номеру. Образец — get_product.
 @app.get("/orders/{order_id}")
 async def get_order(order_id: int):
+    """Возвращает заказ по номеру — по нему клиент следит за оплатой.
+
+    Args:
+        order_id: Номер заказа.
+
+    Returns:
+        dict: Заказ; ``status`` меняется с ``pending`` на ``processed``.
+
+    Raises:
+        HTTPException: 404, если заказа нет.
+    """
     # Заказ читаем с primary: пользователь только что его создал,
     # а на реплике его может ещё не быть (read-your-writes)
     row = await app.state.db.write.fetchrow(
@@ -247,7 +390,12 @@ async def get_order(order_id: int):
 
 @app.get("/admin/replication")
 async def replication_status():
-    """Состояние репликации глазами primary."""
+    """Показывает состояние реплик глазами primary (лаба 6).
+
+    Returns:
+        list[dict]: По строке на реплику: адрес, состояние (``streaming``),
+        режим (``async``) и отставание в байтах и во времени.
+    """
     rows = await app.state.db.write.fetch(
         """SELECT client_addr::text, state, sync_state,
                   pg_wal_lsn_diff(pg_current_wal_lsn(), replay_lsn) AS lag_bytes,

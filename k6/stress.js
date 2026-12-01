@@ -2,7 +2,7 @@
 // Показывает, что PgBouncer держит к базе ограниченное число соединений,
 // сколько бы клиентов ни пришло.
 // Запуск: docker compose run --rm k6 run /scripts/stress.js
-// Во время теста: docker compose exec -T postgres psql -U shop -d shop -c
+// Во время теста: docker compose exec -T pg-primary psql -U shop -d shop -c
 //   "SELECT count(*) FROM pg_stat_activity WHERE backend_type = 'client backend'"
 export { default } from './load.js';
 

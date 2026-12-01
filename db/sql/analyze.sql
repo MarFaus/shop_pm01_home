@@ -1,3 +1,9 @@
+-- Лаба 7: планы трёх «тяжёлых» запросов и топ запросов по pg_stat_statements.
+-- Запускать на реплике (туда идёт чтение каталога):
+--   docker compose exec pg-replica1 psql -U shop -d shop -f /sql/analyze.sql
+-- До индексов в планах будет Seq Scan, после — Index Scan / Bitmap Index Scan.
+-- ANALYZE в EXPLAIN реально выполняет запрос и показывает настоящее время.
+
 \echo '=== План: список товаров категории ==='
 EXPLAIN (ANALYZE, BUFFERS)
 SELECT id, name, price, stock FROM products

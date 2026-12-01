@@ -1,8 +1,11 @@
+# Источник данных подключается сам при старте Grafana — руками ничего настраивать не нужно.
+# uid «prometheus» указан в панелях дашборда shop.json, поэтому менять его нельзя.
 apiVersion: 1
 datasources:
   - name: Prometheus
     type: prometheus
     uid: prometheus
+    # proxy: запросы к Prometheus делает сервер Grafana, а не браузер
     access: proxy
     url: http://prometheus:9090
     isDefault: true
