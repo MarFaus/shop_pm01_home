@@ -1,13 +1,10 @@
 #!/bin/sh
-# Подготовка primary к потоковой репликации.
-# Выполняется ОДИН раз — при первом запуске пустой базы (после 01_schema.sql).
+# Создаёт пользователя для репликации и разрешает ему подключаться
 set -e
 
-# Отдельный пользователь только для репликации
-psql -v ON_ERROR_STOP=1 -U "$POSTGRES_USER" -d "$POSTGRES_DB" <<SQL
-CREATE ROLE replicator WITH REPLICATION LOGIN PASSWORD '${REPLICATION_PASSWORD:-replicator}';
-SQL
+psql -v ON_ERROR_STOP=1 --username "$POSTGRES_USER" --dbname "$POSTGRES_DB" <<-EOSQL
+    CREATE ROLE ${REPLICATION_USER} WITH REPLICATION LOGIN PASSWORD '${REPLICATION_PASSWORD}';
+EOSQL
 
-# Разрешаем репликам подключаться для репликации (с паролем).
-# Обычное правило "host all all all" на репликацию не распространяется.
-echo "host replication replicator all scram-sha-256" >> "$PGDATA/pg_hba.conf"
+# Строка "host all all all" НЕ покрывает репликацию — нужна отдельная запись
+echo "host replication ${REPLICATION_USER} all scram-sha-256" >> "$PGDATA/pg_hba.conf"

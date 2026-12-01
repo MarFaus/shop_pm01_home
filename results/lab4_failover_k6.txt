@@ -1,31 +1,26 @@
-Опыт с отказом: через 20 с docker compose stop redis5 (мастер), через 20 с start.
-Состав кластера после возврата:
-172.18.0.8:6379@16379,redis4 slave 
-172.18.0.7:6379@16379,redis6 slave 
-172.18.0.4:6379@16379,redis2 myself,master 5461-10922
-172.18.0.5:6379@16379,redis3 master 10923-16383
-172.18.0.9:6379@16379,redis5 slave 
-172.18.0.3:6379@16379,redis1 master 0-5460
+ Container shop-k6-run-0bc623ad0e15 Creating 
+ Container shop-k6-run-0bc623ad0e15 Created 
+
 
   █ THRESHOLDS 
 
     http_req_duration
-    ✓ 'p(95)<500' p(95)=206.31ms
+    ✓ 'p(95)<500' p(95)=11.85ms
 
       {name:list}
-      ✓ 'p(95)<10000' p(95)=13.94ms
+      ✓ 'p(95)<10000' p(95)=555.37µs
 
       {name:order}
-      ✓ 'p(95)<10000' p(95)=220.84ms
+      ✓ 'p(95)<10000' p(95)=31.36ms
 
       {name:product}
-      ✓ 'p(95)<10000' p(95)=5ms
+      ✓ 'p(95)<10000' p(95)=4.39ms
 
       {name:search}
-      ✓ 'p(95)<10000' p(95)=9.71ms
+      ✓ 'p(95)<10000' p(95)=1.45ms
 
       {name:top}
-      ✓ 'p(95)<10000' p(95)=3.59ms
+      ✓ 'p(95)<10000' p(95)=535.64µs
 
     http_req_failed
     ✓ 'rate<0.01' rate=0.00%
@@ -33,35 +28,49 @@
 
   █ TOTAL RESULTS 
 
-    checks_total.......: 17073   243.551765/s
-    checks_succeeded...: 100.00% 17073 out of 17073
-    checks_failed......: 0.00%   0 out of 17073
+    checks_total.......: 17620   251.507424/s
+    checks_succeeded...: 100.00% 17620 out of 17620
+    checks_failed......: 0.00%   0 out of 17620
 
     ✓ ответ получен
 
     HTTP
-    http_req_duration..............: avg=22.91ms  min=892.34µs med=2.28ms   max=680.48ms p(90)=6.13ms   p(95)=206.31ms
-      { expected_response:true }...: avg=22.91ms  min=892.34µs med=2.28ms   max=680.48ms p(90)=6.13ms   p(95)=206.31ms
-      { name:list }................: avg=14.08ms  min=1.12ms   med=2.14ms   max=622.19ms p(90)=3.88ms   p(95)=13.94ms 
-      { name:order }...............: avg=216.1ms  min=204.17ms med=206.99ms max=511.11ms p(90)=211.06ms p(95)=220.84ms
-      { name:product }.............: avg=13.62ms  min=892.34µs med=2.24ms   max=609.85ms p(90)=3.94ms   p(95)=5ms     
-      { name:search }..............: avg=14.82ms  min=1.24ms   med=4.96ms   max=612.19ms p(90)=7.77ms   p(95)=9.71ms  
-      { name:top }.................: avg=4.6ms    min=985.89µs med=1.84ms   max=680.48ms p(90)=2.93ms   p(95)=3.59ms  
-    http_req_failed................: 0.00%  0 out of 17073
-    http_reqs......................: 17073  243.551765/s
+    http_req_duration..............: avg=19.03ms  min=153.23µs med=356.46µs max=11.7s  p(90)=4.05ms   p(95)=11.85ms 
+      { expected_response:true }...: avg=19.03ms  min=153.23µs med=356.46µs max=11.7s  p(90)=4.05ms   p(95)=11.85ms 
+      { name:list }................: avg=19.94ms  min=167.18µs med=336.56µs max=10.28s p(90)=484.8µs  p(95)=555.37µs
+      { name:order }...............: avg=124.98ms min=11.17ms  med=17.5ms   max=10.69s p(90)=25.74ms  p(95)=31.36ms 
+      { name:product }.............: avg=11.65ms  min=162.56µs med=358.05µs max=11.7s  p(90)=3.96ms   p(95)=4.39ms  
+      { name:search }..............: avg=17.05ms  min=192.34µs med=398.16µs max=9.95s  p(90)=990.74µs p(95)=1.45ms  
+      { name:top }.................: avg=11.3ms   min=153.23µs med=331.36µs max=9.92s  p(90)=460.5µs  p(95)=535.64µs
+    http_req_failed................: 0.00%  0 out of 17620
+    http_reqs......................: 17620  251.507424/s
 
     EXECUTION
-    iteration_duration.............: avg=123.57ms min=101.03ms med=102.95ms max=781.23ms p(90)=107ms    p(95)=307.03ms
-    iterations.....................: 17073  243.551765/s
+    iteration_duration.............: avg=119.71ms min=100.27ms med=101.16ms max=11.8s  p(90)=104.81ms p(95)=112.27ms
+    iterations.....................: 17620  251.507424/s
     vus............................: 1      min=1          max=49
     vus_max........................: 50     min=50         max=50
 
     NETWORK
-    data_received..................: 16 MB  222 kB/s
-    data_sent......................: 1.4 MB 19 kB/s
+    data_received..................: 17 MB  238 kB/s
+    data_sent......................: 1.4 MB 20 kB/s
 
 
 
 
-running (1m10.1s), 00/50 VUs, 17073 complete and 0 interrupted iterations
-default ✓ [ 100% ] 00/50 VUs  1m10s
+=== docker stats: максимум CPU % за тест (100% = 1 ядро) ===
+shop-rabbitmq-1               228.0
+shop-k6-run-0bc623ad0e15       25.7
+shop-app1-1                    15.6
+shop-app3-1                    15.4
+shop-edge-1                    14.6
+shop-app2-1                    14.6
+shop-pg-primary-1              13.0
+shop-pg-replica1-1             10.5
+shop-pg-replica2-1              9.7
+shop-pgbouncer-1                7.7
+shop-consumer-1                 6.3
+shop-lb-1                       4.8
+[12:03:50] stop redis-1
+C:/Users/20jen/AppData/Local/Temp/claude/f859e5caf02e5d5a/730d316f-fade-4354-8aa3-0b82e83efd11/scratchpad/experiments.sh: line 8: x: command not found
+[12:04:12] start redis-1

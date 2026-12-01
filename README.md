@@ -26,11 +26,11 @@ REST API на FastAPI с базой на 200 000 товаров и 500 000 за�
 
 | | Лаб 1 (старт) | Лаб 8 (финал) | |
 |---|---:|---:|---|
-| **p95 всех запросов** | 168 мс | **11 мс** | в 15 раз быстрее |
-| **p95 оформления заказа** | 235 мс | **23 мс** | в 10 раз быстрее |
-| **CPU базы данных** | до 800% | **~5%** | нагрузку забрали кэши и реплики |
+| **p95 всех запросов** | 168 мс | **7,1 мс** | в 24 раза быстрее |
+| **p95 оформления заказа** | 235 мс | **21,5 мс** | в 11 раз быстрее |
+| **CPU базы данных** | до 800% | **~10%** | нагрузку забрали кэши, реплики и индексы |
 | **Предельная нагрузка** | — | **667 RPS** при 300 пользователях | 0 ошибок |
-| **Отказ любого узла** | падает всё | **0 ошибок** | воркер, мастер Redis, реплика БД |
+| **Отказ узла** | падает всё | **0 ошибок** | воркер, мастер Redis (реплика БД — 8,8%, см. опыты) |
 
 ![Дашборд Grafana во время нагрузочного теста](docs/img/grafana-app.png)
 
@@ -65,7 +65,7 @@ flowchart LR
 
     APP -- "кэш" --> RC[("Redis Cluster<br/>3 мастера + 3 реплики")]
     APP -- "SQL" --> PGB["PgBouncer<br/>пул соединений"]
-    APP -- "заказы" --> MQ[["RabbitMQ<br/>очередь orders"]]
+    APP -- "заказы" --> MQ[["RabbitMQ<br/>очередь orders.process"]]
     MQ --> CONS["consumer<br/>оплата заказа"]
     CONS --> PGB
 
@@ -98,21 +98,24 @@ flowchart LR
 ```powershell
 git clone https://github.com/MarFaus/shop_pm01_home.git shop
 cd shop
-docker compose up -d --build
+docker compose --profile monitoring up -d --build
 docker compose ps
+# Лаб 7: индексы ставятся вручную, чтобы был замер «до/после»
+docker compose exec pg-primary psql -U shop -d shop -f /sql/indexes.sql
 ```
 
 > [!NOTE]
 > Первый запуск идёт 1–2 минуты: Docker скачивает образы, грузит 700 000 строк в базу и копирует её на реплики.
-> Всё готово, когда `postgres`, реплики и `rabbitmq` в статусе `healthy`, остальные — `Up`.
-> `redis-init` и `db-migrate` в статусе `Exited (0)` — это одноразовые контейнеры, так и должно быть.
+> Всё готово, когда `pg-primary`, реплики и `rabbitmq` в статусе `healthy`, остальные — `Up`.
+> `redis-init` в статусе `Exited (0)` — одноразовый контейнер, так и должно быть.
+> В Git Bash перед командами с путями внутри контейнера (`/sql/...`, `/scripts/...`) — `export MSYS_NO_PATHCONV=1`.
+> Сквозная проверка всех лаб: `bash scripts/smoke.sh` (26 проверок, ожидается `FAIL=0`).
 
 | Что | Адрес | Вход |
 |---|---|---|
-| 🛍 **Витрина магазина** | http://localhost:8080/shop/ | — |
+| 🛍 **Витрина магазина** | http://localhost:8080/ | — |
 | 🛒 API магазина (через edge-кэш) | http://localhost:8080 | — |
 | 📖 Swagger — все методы API | http://localhost:8080/docs | — |
-| ⚖️ Балансировщик в обход кэша | http://localhost:8081 | — |
 | 📊 Grafana, дашборд «Мини-магазин» | http://localhost:3000 | без входа · `admin` / `admin` |
 | 🔥 Prometheus | http://localhost:9090/targets | — |
 | 🐰 RabbitMQ | http://localhost:15672 | `shop` / `shop` |
@@ -126,7 +129,7 @@ docker compose ps
 
 <img src="docs/img/shop.png" alt="Витрина: категория, карточка товара, оплаченный заказ и журнал запросов" width="100%">
 
-Файл — [`web/index.html`](web/index.html) (один статический файл без сборки), отдаёт его edge-nginx.
+Файлы — [`edge/static/index.html`](edge/static/index.html) и `style.css`, отдаёт их edge-nginx (`X-Cache-Status: EDGE-STATIC`).
 Нагрузочный тест витрину не трогает.
 
 ```powershell
@@ -141,13 +144,15 @@ docker compose down -v   # остановить и удалить базы, оч
 
 | Метод | Что делает | Откуда данные |
 |---|---|---|
-| `GET /products/{id}` | карточка товара | Redis → primary |
+| `GET /products/{id}` | карточка товара | Redis → реплика |
 | `GET /products?category_id=` | товары категории, сначала дорогие | Redis → реплика |
-| `GET /products/search?q=` | поиск по названию | Redis → реплика |
+| `GET /products/search?q=` | поиск по названию (не кэшируется) | реплика |
 | `GET /stats/top-products` | топ-10 продаж за неделю | Redis → реплика |
 | `POST /orders` | заказ: резерв товара + очередь на оплату, ответ `202` | primary + RabbitMQ |
 | `GET /orders/{id}` | заказ по номеру (`pending` → `processed`) | primary |
 | `GET /health` | состояние воркера, кэша и реплик | — |
+| `GET /admin/cache-node/{id}` | на каком узле Redis лежит ключ товара | Redis Cluster |
+| `GET /admin/replication` | состояние реплик (`pg_stat_replication`) | primary |
 
 </details>
 
@@ -196,7 +201,7 @@ sequenceDiagram
 
     К->>A: POST /orders
     A->>DB: BEGIN · SELECT ... FOR UPDATE · stock − 1 · INSERT (pending) · COMMIT
-    A->>Q: publish {order_id} (persistent, с подтверждением)
+    A->>Q: publish {order_id} (persistent) — после COMMIT
     A-->>К: 202 Accepted · status: pending · ~15 мс
     Q->>C: сообщение
     C->>C: «платёжный шлюз» 0,2 с
@@ -265,9 +270,10 @@ X-Cache-Status: HIT          ← edge-кэш (лаб 8): этот ответ о�
 | Ключ | TTL | Инвалидация |
 |---|---|---|
 | `product:{id}` | 60 с | удаляется после заказа (остаток изменился) |
-| `list:{cat}:{limit}:{offset}` | 30 с | только TTL |
-| `search:{q}:{limit}` | 60 с | только TTL |
-| `stats:top` | 30 с | только TTL |
+| `products:cat:{cat}:{limit}:{offset}` | 30 с | только TTL |
+| `stats:top-products` | 30 с | только TTL |
+
+Поиск не кэшируется: уникальных запросов слишком много. Выключить кэш для сравнения — переменная `CACHE_ENABLED=0`.
 
 Если Redis недоступен, магазин работает напрямую с БД: кэш ускоряет, но не хранит данные.
 
@@ -278,33 +284,32 @@ X-Cache-Status: HIT          ← edge-кэш (лаб 8): этот ответ о�
 <details>
 <summary><b>Лаб 4 · Redis Cluster</b> — 6 узлов, шардирование, failover</summary>
 
-**Сделано:** `redis/redis.conf` и `redis/cluster-init.sh`. Ключи делятся между мастерами по слотам: `CRC16(ключ) mod 16384`.
+**Сделано:** `redis/redis.conf` и `redis/init-cluster.sh` (узлы на постоянных адресах 172.30.0.11–16). Ключи делятся между мастерами по слотам: `CRC16(ключ) mod 16384`.
 
 ```
-redis1 master 0-5460        redis4 slave
-redis2 master 5461-10922    redis5 slave
-redis3 master 10923-16383   redis6 slave
+redis-1 master 0-5460        redis-4..6 — реплики
+redis-2 master 5461-10922
+redis-3 master 10923-16383
 ```
 
-**Опыт:** мастер остановили под нагрузкой. Через 5 с его реплика стала мастером, а вернувшийся узел встал репликой. **0 ошибок.** Чтобы пользователь не ждал переключения, на любую операцию с кэшем стоит потолок 0,3 с.
+**Опыт:** `redis-1` остановили под нагрузкой. Через 5 с его реплика `redis-5` стала мастером, вернувшийся `redis-1` встал репликой. **0 ошибок**, но отдельные запросы ждали до 11,7 с, пока клиент искал новый мастер (в `cache.py` методички нет таймаута).
 
 </details>
 
 <details>
 <summary><b>Лаб 5 · RabbitMQ</b> — асинхронная обработка заказов</summary>
 
-**Сделано:** `app/mq.py`, `app/consumer.py`, `rabbitmq/limits.conf`, тест всплеска `k6/orders.js`.
+**Сделано:** `app/mq.py`, `app/consumer.py`, `rabbitmq/limits.conf`, тест всплеска `k6/orders.js`. Очередь — `orders.process`.
 
 Чтобы заказ не потерялся:
-- очередь `durable`, сообщения `persistent`, `publisher_confirms`;
+- очередь `durable`, сообщения `persistent`;
 - публикация — **после** коммита, ack — только после записи в БД;
 - `UPDATE ... WHERE status = 'pending'` — повторное сообщение ничего не испортит (идемпотентность);
-- ошибочные сообщения уходят в `orders.dead`, а не крутятся по кругу;
-- страховка: consumer переотправляет заказы, «застрявшие» в `pending`.
+- `prefetch = 10`, оплата 0,2 с → один consumer разбирает ~50 заказов/с.
 
 ![Очередь orders в RabbitMQ во время всплеска 300 заказов/с](docs/img/rabbitmq-queue.png)
 
-<sub>Всплеск 300 заказов/с: API публикует 300 сообщений/с, consumer обрабатывает ~230/с, и очередь копит разницу. После пика она разбирается за секунды.</sub>
+<sub>Скриншот с первой версии (prefetch 50). На итоговом стенде `orders.js` даёт 254 заказа/с при p95 103 мс; очередь копит разницу и разбирается со скоростью ~50/с.</sub>
 
 **Результат:** p95 заказа **упал с 210 до 25 мс**, общий p95 — с 205 до 11 мс.
 
@@ -316,40 +321,41 @@ redis3 master 10923-16383   redis6 slave
 **Сделано:** `db/init/02_replication.sh`, `db/replica-entrypoint.sh`, `app/db.py`.
 
 - Реплика при первом запуске копирует базу (`pg_basebackup`), затем получает изменения потоком WAL.
-- **Слоты репликации**: primary не удалит WAL, пока реплика его не получила.
-- `app/db.py` читает с реплик по очереди. Если реплика недоступна, запрос уходит на primary, а реплика пропускается 10 с.
-- `GET /orders/{id}` и карточка товара при промахе кэша читаются с primary — **read-your-writes**: покупатель сразу видит свой заказ и актуальный остаток.
+- Запас WAL для реплик — `wal_keep_size = 512MB` (слоты не используются, как в методичке).
+- `app/db.py`: `db.write` — primary, `db.read` — реплики по кругу (`itertools.cycle`).
+- `GET /orders/{id}` читается с primary — **read-your-writes**: покупатель сразу видит свой заказ.
 
 ```
- application_name | state     |     slot_name | active
- walreceiver      | streaming |     replica1  | t
- walreceiver      | streaming |     replica2  | t
+$ curl -s localhost:8080/admin/replication
+[{"client_addr": "172.30.1.x", "state": "streaming", ...}, {"state": "streaming", ...}]
 ```
 
-**Результат:** CPU primary упал до ~5%. Остановка реплики под нагрузкой — **0 ошибок**.
+**Результат:** чтение ушло с primary на реплики. Остановка реплики под нагрузкой — **8,8% ошибок**: `db.py` из методички не обходит упавшую реплику (это вопрос 4 лаб 6, ответ в [ОТВЕТЫ.md](ОТВЕТЫ.md)).
 
 </details>
 
 <details>
 <summary><b>Лаб 7 · PgBouncer и тюнинг</b> — пул соединений, postgresql.conf, индексы</summary>
 
-**Сделано:** `pgbouncer/`, `db/conf/postgresql.conf`, `db/init/03_extensions.sql`, `db/sql/indexes.sql`, `explain.sql`, `top_queries.sql`, `k6/stress.js`.
+**Сделано:** `pgbouncer/` (базы `shop_rw`, `shop_ro1`, `shop_ro2`), `db/conf/postgresql.conf`, `db/init/03_extensions.sql`, `db/sql/indexes.sql`, `analyze.sql`, `reset-stats.sql`, `k6/search.js`.
 
-**Индексы** (EXPLAIN ANALYZE до → после):
+**Индексы** (EXPLAIN ANALYZE на реплике до → после, `db/sql/analyze.sql`):
 
 | Запрос | До | После | Индекс |
 |---|---:|---:|---|
-| Список категории | 17,2 мс | **0,25 мс** | B-tree `(category_id, price DESC)` |
-| Поиск без совпадений | 63,6 мс | **0,56 мс** | GIN по триграммам `pg_trgm` |
-| Топ продаж за неделю | 114,6 мс | **42,5 мс** | `(created_at) INCLUDE (product_id, quantity)` → Index Only Scan |
+| Список категории | 10,2 мс | **0,19 мс** | B-tree `(category_id, price DESC)` |
+| Поиск `ILIKE '%…%'` | 1,3 мс | **0,75 мс** | GIN по триграммам `pg_trgm` |
+| Топ продаж за неделю | 51,7 мс | **24,9 мс** | `(created_at) INCLUDE (...)` → Index Only Scan |
 
-**PgBouncer** в режиме `transaction`: при 300 пользователях к нему подключено 78 клиентов, а к самим базам — 34 соединения.
+Под нагрузкой (`k6/search.js`): p95 списка 35 → 9,5 мс, поиска 15 → 3,6 мс, CPU реплик ~284% → ~26%.
 
-**Находка через `pg_stat_statements`:** asyncpg после *каждого* запроса слал `RESET ALL; CLOSE ALL; …`. Это лишний сетевой круг, поэтому отключено.
+**PgBouncer** в режиме `transaction`: много дешёвых клиентских соединений → до 15 реальных на базу. Кэш prepared statements asyncpg отключён (`DB_STATEMENT_CACHE_SIZE=0`).
+
+**`pg_stat_statements`:** средний список 15,8 → 1,37 мс, поиск 3,95 → 0,65 мс.
 
 ![Дашборд PostgreSQL](docs/img/grafana-postgres.png)
 
-<sub>Транзакции, соединения, отставание реплик и прочитанные строки по каждому серверу.</sub>
+<sub>Скриншот с первой версии проекта.</sub>
 
 </details>
 
@@ -361,13 +367,13 @@ redis3 master 10923-16383   redis6 slave
 - `proxy_cache_lock` — за устаревшим ответом к приложению идёт один запрос, а не сто;
 - `proxy_cache_use_stale` — если приложение упало, отдаётся последняя копия.
 
-**Мониторинг:** приложение отдаёт `/metrics` (запросы, гистограмма времени ответа по маршрутам, попадания в кэш, CPU). Экспортеры отдают метрики PostgreSQL, Redis и nginx, у RabbitMQ есть встроенный плагин. Prometheus опрашивает 16 целей раз в 5 с.
+**Мониторинг:** приложение отдаёт `/metrics` (`app_requests_total`, гистограмма `app_request_duration_seconds` по шаблонам маршрутов, `app_cache_total`). Экспортеры отдают метрики PostgreSQL, Redis Cluster и nginx (`stub_status` у lb), у RabbitMQ встроенный плагин. Prometheus опрашивает 7 целей; дашборд Grafana (6 панелей методички + 5xx) подгружается из `monitoring/grafana/dashboards/shop.json`.
 
 ![Цели Prometheus](docs/img/prometheus-targets.png)
 
 ![Кэш и очередь](docs/img/grafana-cache-queue.png)
 
-**Результат:** edge принимает ~60% запросов, CPU воркеров упал вдвое, медиана ответа — **0,4 мс**.
+**Результат:** 294,8 RPS, p95 **7,1 мс**, 0 ошибок; CPU воркеров ~13% (в лаб 7 было ~32%).
 
 </details>
 
@@ -382,7 +388,7 @@ xychart-beta
     title "p95 времени ответа, мс"
     x-axis ["Лаб 1", "Лаб 2", "Лаб 3", "Лаб 4", "Лаб 5", "Лаб 6", "Лаб 7", "Лаб 8"]
     y-axis "мс" 0 --> 220
-    bar [168, 205, 205, 206, 10.5, 12.7, 12.1, 11.2]
+    bar [168, 205, 205, 206, 10.5, 12.7, 12.1, 7.1]
 ```
 
 | Лаб | RPS | p95, мс | Ошибки | p95 search | p95 order | Узкое место |
@@ -394,7 +400,9 @@ xychart-beta
 | 5 | 289,2 | **10,5** | 0% | 9,3 | **39,3** | воркеры app |
 | 6 | 287,9 | 12,7 | 0% | 10,4 | 24,9 | воркеры app; primary ~5% |
 | 7 | 288,6 | 12,1 | 0% | 8,9 | 28,0 | воркеры app; БД почти без нагрузки |
-| 8 | 292,6 | 11,2 | 0% | 8,7 | 23,2 | нет — упёрлись в сам тест |
+| 8 | 294,8 | 7,1 | 0% | 0,65 | 21,5 | нет — упёрлись в сам тест |
+
+Строки 1–7 — первая версия проекта (ноябрь), строка 8 — итоговый стенд после сверки с методичкой (1 декабря).
 
 > [!TIP]
 > **Почему RPS почти не растёт?** Его ограничивает сам тест: в среднем ~30 пользователей, и каждый после запроса ждёт 0,1 с, то есть больше ~300 RPS не получится при любом сервере. Прогресс видно по p95 и по загрузке CPU. Настоящий предел показывает стресс-тест `k6/stress.js`: **667 RPS** при 300 пользователях.
@@ -408,6 +416,7 @@ xychart-beta
 ```powershell
 docker compose run --rm k6 run /scripts/load.js     # основной замер (70 с)
 docker compose run --rm k6 run /scripts/orders.js   # всплеск заказов (смотреть очередь в RabbitMQ)
+docker compose run --rm k6 run /scripts/search.js   # лаб 7: список и поиск до/после индексов
 docker compose run --rm k6 run /scripts/stress.js   # 300 пользователей
 ```
 
@@ -419,10 +428,10 @@ docker compose run --rm k6 run /scripts/stress.js   # 300 пользовател
 
 | Что уронили | Что произошло | Ошибок |
 |---|---|:---:|
-| воркер `app2` | nginx исключил его и повторил GET-запросы на других | **0** из 16 774 |
-| мастер Redis `redis5` | через 5 с реплика стала мастером, вернувшийся узел — репликой | **0** из 17 073 |
-| реплика `postgres-r1` | чтение ушло на вторую реплику и primary | **0** из 19 569 |
-| всплеск 300 заказов/с | очередь выросла и разобралась после пика | **0** |
+| воркер `app2` | nginx исключил его и повторил GET-запросы на других | **0** из 20 562 |
+| мастер Redis `redis-1` | через 5 с `redis-5` стал мастером, вернувшийся узел — репликой; отдельные запросы ждали до 11,7 с | **0** из 17 620 |
+| реплика `pg-replica2` | `db.py` продолжал слать на неё чтение по кругу | **1 767** из 20 082 (8,8%) |
+| всплеск `orders.js` (254 заказа/с) | очередь выросла до ~7 400 и разбиралась ~50/с | **0** из 11 459 |
 
 ---
 
@@ -432,16 +441,16 @@ docker compose run --rm k6 run /scripts/stress.js   # 300 пользовател
 
 | Симптом | Причина | Решение |
 |---|---|---|
-| После пересоздания воркеров — **502** | nginx запомнил старые IP контейнеров | `resolver 127.0.0.11` + `zone` + `server ... resolve` |
-| Отдельные `curl` всегда попадали в app1 | у каждого процесса nginx свой счётчик балансировки | общая `zone` для upstream |
-| Запросы висели до **10 с** при failover Redis | клиент кластера долго ретраит | потолок 0,3 с на операцию кэша, потом сразу в БД |
-| RabbitMQ ел **150–250% CPU** без нагрузки | healthcheck запускал виртуальную машину Erlang + busy-wait | `nc -z` вместо `rabbitmq-diagnostics`, `+sbwt none` |
-| `shop_r2` молча читал из **r1** | PgBouncer закэшировал DNS, а IP реплик поменялись местами | `dns_max_ttl = 2` |
-| Запрос ждал **30 с** при упавшей реплике | DNS-поиск остановленного контейнера | таймаут чтения с реплики 1 с → primary |
-| В кэш мог попасть **старый остаток** | после заказа ключ удалён, а реплика ещё не получила UPDATE | карточку при промахе читаем с primary |
-| На каждый запрос — лишние `RESET ALL; CLOSE ALL` | сброс сессии в пуле asyncpg | `reset=_no_reset` (сессионного состояния нет) |
+| Redis: `FATAL CONFIG ... wrong number of arguments` | в `redis.conf` методички комментарий `#` в одной строке с параметром | комментарии вынесены на отдельные строки |
+| PgBouncer: `invalid value "2000 ; клиентов…"` | то же с `;` в `pgbouncer.ini` | то же |
+| `POST /orders` висел **30 с**, 25% ошибок | RabbitMQ занимает ~180 МБ уже без нагрузки, порог 180MB из методички сразу включал memory alarm и блокировал издателей | порог 256MiB, `mem_limit: 384m` (`rabbitmq/limits.conf`) |
+| RabbitMQ — 150–220% CPU в `docker stats` | healthcheck `rabbitmq-diagnostics` запускает отдельную Erlang-VM | оставлен как в методичке; в журнале не считается узким местом |
+| После пересоздания воркеров — **502** | nginx запомнил старые IP контейнеров | `resolver 127.0.0.11` + `zone` + `server ... resolve` (lb и edge) |
+| Реплика читала не ту базу после пересоздания | PgBouncer закэшировал DNS, IP поменялись местами | `dns_max_ttl = 2` |
 | Скрипты в контейнере: `/bin/sh^M` | Windows-переводы строк | `.gitattributes` с `eol=lf` |
-| В Git Bash `/scripts/load.js` → `C:/Program Files/Git/...` | MSYS подменяет пути | `MSYS_NO_PATHCONV=1` или PowerShell |
+| В Git Bash `/sql/indexes.sql` → `C:/Program Files/Git/sql/...` | MSYS подменяет пути | `MSYS_NO_PATHCONV=1` или PowerShell |
+
+**Отступления от методички** (всё остальное — как в ней): исправленные комментарии в `redis.conf` и `pgbouncer.ini`; память RabbitMQ; `resolve`/`zone` в nginx; `dns_max_ttl` в PgBouncer; `stub_status` на lb для nginx-exporter; закреплённые версии образов и пакетов; витрина в `edge/static` с вынесенным `style.css`; дашборд Grafana сохранён в JSON и подгружается provisioning'ом.
 
 Проект проверен с нуля: чистый `git clone` → `docker compose up -d --build` → все проверки по 8 лабам проходят примерно за 90 секунд.
 
@@ -451,11 +460,11 @@ docker compose run --rm k6 run /scripts/stress.js   # 300 пользовател
 
 ```
 shop/
-├── docker-compose.yml          26 сервисов + k6: вся система в одном файле
+├── docker-compose.yml          23 сервиса + k6: вся система в одном файле
 ├── app/
 │   ├── main.py                 API магазина, метрики
-│   ├── cache.py                Redis / Redis Cluster, cache-aside
-│   ├── db.py                   primary + реплики, переключение при отказе
+│   ├── cache.py                cache-aside поверх Redis Cluster
+│   ├── db.py                   db.write → primary, db.read → реплики по кругу
 │   ├── mq.py                   публикация заказов в RabbitMQ
 │   ├── consumer.py             обработка заказов из очереди
 │   ├── Dockerfile
@@ -463,18 +472,17 @@ shop/
 ├── db/
 │   ├── init/                   схема + 700 000 строк, репликация, расширения
 │   ├── conf/postgresql.conf    память, SSD, репликация, pg_stat_statements
-│   ├── sql/                    индексы, EXPLAIN, топ запросов
+│   ├── sql/                    indexes.sql, analyze.sql, reset-stats.sql
 │   └── replica-entrypoint.sh   запуск реплики через pg_basebackup
 ├── nginx/default.conf          балансировщик
-├── edge/default.conf           CDN-кэш
+├── edge/                       default.conf (CDN-кэш), static/ (витрина)
 ├── redis/                      конфиг узла и сборка кластера
 ├── rabbitmq/limits.conf
 ├── pgbouncer/                  pgbouncer.ini, userlist.txt
 ├── monitoring/                 prometheus.yml, Grafana: источник + дашборд
-├── k6/                         load.js, orders.js, stress.js
+├── k6/                         load.js, orders.js, search.js, stress.js
 ├── results/                    отчёты k6, docker stats, планы запросов
-├── web/index.html              витрина магазина (/shop/)
-├── docs/report/                отчёты по лабам 0–8 (.docx)
+├── docs/report/                отчёты по лабам 0–8 (.docx, первая версия)
 ├── scripts/smoke.sh            сквозная проверка стенда (26 проверок)
 ├── ЖУРНАЛ.md                   журнал замеров
 └── ОТВЕТЫ.md                   ответы на контрольные вопросы
@@ -491,20 +499,20 @@ curl.exe http://localhost:8080/orders/999999999
 # Лаб 3, 8: X-Cache (Redis) и X-Cache-Status (edge)
 curl.exe -i http://localhost:8080/products/42
 
-# Лаб 4: состав кластера
-docker compose exec redis1 redis-cli cluster nodes
+# Лаб 4: состав кластера, на каком узле ключ
+docker compose exec redis-1 redis-cli cluster nodes
+curl.exe http://localhost:8080/admin/cache-node/42
 
 # Лаб 5: заказ — сразу pending, через 0,2 с processed
 curl.exe -X POST http://localhost:8080/orders -H "Content-Type: application/json" -d '{\"product_id\": 5}'
 
-# Лаб 6: реплики и слоты
-docker compose exec postgres psql -U shop -d shop -c "SELECT client_addr, state, replay_lag FROM pg_stat_replication"
-docker compose exec postgres psql -U shop -d shop -c "SELECT slot_name, active FROM pg_replication_slots"
+# Лаб 6: реплики; запись на реплику запрещена
+curl.exe http://localhost:8080/admin/replication
+docker compose exec pg-replica1 psql -U shop -d shop -c "DELETE FROM products WHERE id = 1"
 
-# Лаб 7: планы запросов, самые тяжёлые запросы, пулы PgBouncer
-docker compose exec postgres psql -U shop -d shop -f /sql/explain.sql
-docker compose exec postgres-r1 psql -U shop -d shop -f /sql/top_queries.sql
-docker compose exec -e PGPASSWORD=shop pgbouncer psql -h 127.0.0.1 -p 6432 -U shop pgbouncer -c "SHOW POOLS"
+# Лаб 7: пулы PgBouncer, планы запросов
+docker compose exec -e PGPASSWORD=shop pg-primary psql -h pgbouncer -p 6432 -U shop pgbouncer -c "SHOW POOLS"
+docker compose exec pg-replica1 psql -U shop -d shop -f /sql/analyze.sql
 ```
 
 </details>

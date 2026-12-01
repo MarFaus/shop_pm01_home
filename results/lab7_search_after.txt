@@ -1,0 +1,49 @@
+ Container shop-k6-run-2c2073b81f13 Creating 
+ Container shop-k6-run-2c2073b81f13 Created 
+
+
+  █ THRESHOLDS 
+
+    http_req_duration{name:list}
+    ✓ 'p(95)<200' p(95)=9.49ms
+
+    http_req_duration{name:search}
+    ✓ 'p(95)<200' p(95)=3.64ms
+
+
+  █ TOTAL RESULTS 
+
+    HTTP
+    http_req_duration..............: avg=2.6ms    min=162.08µs med=398.58µs max=503.96ms p(90)=7.39ms  p(95)=8.63ms  
+      { expected_response:true }...: avg=2.6ms    min=162.08µs med=398.58µs max=503.96ms p(90)=7.39ms  p(95)=8.63ms  
+      { name:list }................: avg=4.47ms   min=162.08µs med=3.84ms   max=503.96ms p(90)=8.56ms  p(95)=9.49ms  
+      { name:search }..............: avg=739.19µs min=174.94µs med=299.25µs max=25.57ms  p(90)=3.02ms  p(95)=3.64ms  
+    http_req_failed................: 0.00%  0 out of 14236
+    http_reqs......................: 14236  315.621439/s
+
+    EXECUTION
+    iteration_duration.............: avg=105.89ms min=100.53ms med=105.01ms max=605.16ms p(90)=109.9ms p(95)=110.87ms
+    iterations.....................: 7118   157.810719/s
+    vus............................: 1      min=1          max=20
+    vus_max........................: 20     min=20         max=20
+
+    NETWORK
+    data_received..................: 30 MB  666 kB/s
+    data_sent......................: 1.3 MB 29 kB/s
+
+
+
+
+=== docker stats: максимум CPU % за тест (100% = 1 ядро) ===
+shop-rabbitmq-1                73.2
+shop-pg-replica1-1             26.1
+shop-pg-replica2-1             24.5
+shop-app3-1                    21.3
+shop-app2-1                    20.4
+shop-app1-1                    20.3
+shop-k6-run-2c2073b81f13       16.2
+shop-edge-1                    14.7
+shop-pgbouncer-1               10.8
+shop-lb-1                       6.5
+shop-pg-primary-1               6.2
+shop-redis-exporter-1           1.6

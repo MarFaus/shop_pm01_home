@@ -1,16 +1,11 @@
-k6/orders.js, RATE=150: avg=14.63ms med=13.83ms p(95)=21.67ms, 4501 запросов, 0 ошибок, очередь пустая.
+ Container shop-k6-run-ce242ff81094 Creating 
+ Container shop-k6-run-ce242ff81094 Created 
 
-k6/orders.js, RATE=300 (перегрузка). Глубина очереди orders каждые 5 с:
-221
-575
-1176
-910
-(пик ~1200 сообщений, через ~10 с после конца теста очередь пустая)
 
   █ THRESHOLDS 
 
     http_req_duration
-    ✗ 'p(95)<200' p(95)=1.15s
+    ✓ 'p(95)<300' p(95)=103.41ms
 
     http_req_failed
     ✓ 'rate<0.01' rate=0.00%
@@ -18,32 +13,41 @@ k6/orders.js, RATE=300 (перегрузка). Глубина очереди ord
 
   █ TOTAL RESULTS 
 
-    checks_total.......: 7891    262.913321/s
-    checks_succeeded...: 100.00% 7891 out of 7891
-    checks_failed......: 0.00%   0 out of 7891
+    checks_total.......: 11459   254.367495/s
+    checks_succeeded...: 100.00% 11459 out of 11459
+    checks_failed......: 0.00%   0 out of 11459
 
-    ✓ заказ принят (202)
+    ✓ заказ принят (201/202)
 
     HTTP
-    http_req_duration..............: avg=342.28ms min=8.68ms med=111.13ms max=2.59s p(90)=970.04ms p(95)=1.15s
-      { expected_response:true }...: avg=342.28ms min=8.68ms med=111.13ms max=2.59s p(90)=970.04ms p(95)=1.15s
-    http_req_failed................: 0.00%  0 out of 7891
-    http_reqs......................: 7891   262.913321/s
+    http_req_duration..............: avg=47.77ms min=10.4ms  med=39.17ms max=864.49ms p(90)=66.99ms  p(95)=103.41ms
+      { expected_response:true }...: avg=47.77ms min=10.4ms  med=39.17ms max=864.49ms p(90)=66.99ms  p(95)=103.41ms
+    http_req_failed................: 0.00%  0 out of 11459
+    http_reqs......................: 11459  254.367495/s
 
     EXECUTION
-    dropped_iterations.............: 1109   36.9498/s
-    iteration_duration.............: avg=342.6ms  min=8.81ms med=111.4ms  max=2.59s p(90)=970.34ms p(95)=1.15s
-    iterations.....................: 7891   262.913321/s
-    vus............................: 5      min=5         max=200
-    vus_max........................: 200    min=63        max=200
+    iteration_duration.............: avg=98.46ms min=60.92ms med=89.84ms max=915.07ms p(90)=117.57ms p(95)=154.12ms
+    iterations.....................: 11459  254.367495/s
+    vus............................: 1      min=1          max=30
+    vus_max........................: 30     min=30         max=30
 
     NETWORK
-    data_received..................: 2.7 MB 89 kB/s
-    data_sent......................: 1.2 MB 40 kB/s
+    data_received..................: 4.1 MB 92 kB/s
+    data_sent......................: 1.7 MB 39 kB/s
 
 
 
 
-running (0m30.0s), 000/200 VUs, 7891 complete and 0 interrupted iterations
-sale ✓ [ 100% ] 000/200 VUs  30s  300.00 iters/s
-
+=== docker stats: максимум CPU % за тест (100% = 1 ядро) ===
+shop-rabbitmq-1               258.6
+shop-pg-primary-1              96.7
+shop-app1-1                    45.0
+shop-app3-1                    42.8
+shop-app2-1                    42.4
+shop-pgbouncer-1               37.3
+shop-k6-run-ce242ff81094       19.8
+shop-pg-replica2-1             12.3
+shop-lb-1                      11.6
+shop-edge-1                     9.8
+shop-pg-replica1-1              9.6
+shop-consumer-1                 6.8

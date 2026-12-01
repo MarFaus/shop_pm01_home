@@ -1,50 +1,43 @@
 # Заметки по проекту
 
 ## Что это
-Практикум ПМ01 «Мини-магазин». Задание — 51.docx: в нём шаги только для лаб 0–2, для 3–8 —
-только план и итоговая структура файлов. Лабы 3–8 сделаны по плану; когда придёт методичка,
-сверить с ней (имена файлов, порты, команды).
-- Этот репозиторий (`shop_pm01_home`) — готовый рабочий проект, делает Claude. Коммит + тег на лабу.
+Практикум ПМ01 «Мини-магазин», 8 лаб по полной методичке (docx с шагами и контрольными вопросами).
+1 декабря проект сверен с методичкой: имена сервисов, код app/, конфиги, k6-скрипты — как в ней,
+отступления перечислены в README («Отступления от методички»).
+- Этот репозиторий (`shop_pm01_home`) — готовый рабочий проект, делает Claude.
 - `shop_pm01_full` — пользователь делает сам по шагам для преподавателя. Туда не пушить.
+- Теги lab-0..lab-8 стоят на коммитах первой версии (ноябрь); сверка — отдельным коммитом поверх, теги не двигали.
 
 ## Запуск
-- Перед работой запустить Docker Desktop (без него `failed to connect to the docker API`).
-- `docker compose up -d --build`, затем `docker compose ps`. С нуля ~1–2 мин.
-- Замер: `docker compose run --rm k6 run /scripts/load.js`. k6/load.js не менять.
-- Изменили db/init или нужна чистая база: `docker compose down -v` (init-скрипты идут только на пустой базе).
+- Сначала Docker Desktop (без него `failed to connect to the docker API`).
+- `docker compose --profile monitoring up -d --build`, затем `docker compose ps`. С нуля ~1–2 мин.
+- Индексы (лаб 7) вручную, чтобы был замер до/после:
+  `docker compose exec pg-primary psql -U shop -d shop -f /sql/indexes.sql`.
+- Проверка: `bash scripts/smoke.sh` → 26 PASS (индексы должны быть уже применены).
+- Замеры: `docker compose run --rm k6 run /scripts/load.js` (и orders.js, search.js, stress.js).
+- Чистая база: `docker compose down -v` (init-скрипты идут только на пустом томе).
 
 ## Подводные камни (уже наступили)
-- Git Bash превращает `/scripts/load.js`, `/sql/...` в `C:/Program Files/Git/...`:
-  ставить `MSYS_NO_PATHCONV=1`. В PowerShell проблемы нет.
-- nginx запоминает IP воркеров при старте → после пересоздания app был 502. Решено: `zone` + `resolve`
-  + `resolver 127.0.0.11` (nginx ≥ 1.27.3). `zone` заодно сделал балансировку общей для всех процессов.
-- PgBouncer кэширует DNS: после пересоздания реплик `shop_r2` ходил по старому IP в r1.
-  Решено `dns_max_ttl = 2`.
-- Остановленная реплика через PgBouncer давала ожидание до 30 с (DNS) → в `db.py` таймаут чтения
-  с реплики 1 с и переключение на primary.
-- Redis Cluster при failover: клиент ретраил до 10 с → потолок 0,3 с на операцию кэша.
-- RabbitMQ: `rabbitmq-diagnostics` в healthcheck давал всплески CPU 150% каждые 10 с → `nc -z`.
-  Плюс `+sbwt none` (busy-wait Erlang).
-- asyncpg на каждый запрос слал RESET ALL/CLOSE ALL → `reset=_no_reset` в пулах.
-- RPS во всех лабах ~240–290: потолок самого load.js (`sleep(0.1)`, ~30 VU). Прогресс видно по p95 и CPU.
-
-- Ревью субагентом нашло: неидемпотентный redis-init (блокировал запуск API), гонку кэша с репликой
-  (карточка при промахе теперь читается с primary), репликацию без слотов. Всё исправлено.
-- Скриншоты для README — в docs/img, снимать через Playwright (встроенный браузер ужимает до 800 px).
-- Проверка с нуля: чистый `git clone` + `down -v` + `up --build` — ~90 с, затем `bash scripts/smoke.sh` (26 проверок, 0 FAIL).
-- Отчёты: `docs/report/spec_labN.json` → `python ~/.claude/skills/lab-report/scripts/build_report.py spec out.docx`.
-  Без титула (как в прошлых отчётах пользователя); код взят из тегов lab-N, выводы команд — с итогового стенда.
+- Git Bash превращает `/scripts/...`, `/sql/...` в `C:/Program Files/Git/...` → `export MSYS_NO_PATHCONV=1`.
+- В redis.conf и pgbouncer.ini методички комментарии в одной строке с параметром — оба сервиса падают.
+  Комментарии вынесены на свои строки.
+- RabbitMQ: порог памяти 180MB из методички = память без нагрузки → блокировка издателей, POST висел 30 с.
+  Сейчас 256MiB при mem_limit 384m.
+- Healthcheck `rabbitmq-diagnostics` даёт у rabbitmq всплески 150–220% CPU в docker stats — не путать
+  с узким местом (оставлен как в методичке).
+- nginx (lb, edge) и PgBouncer кэшируют IP контейнеров → `resolve`/`zone`, `dns_max_ttl = 2`.
+- `db.py` из методички не обходит упавшую реплику: опыт stop pg-replica2 даёт ~9% ошибок. Это
+  ответ на вопрос 4 лаб 6 — специально не исправлено.
+- `cache.py` без таймаута: при отказе мастера Redis отдельные запросы ждут до ~12 с.
+- В старом томе rabbitdata остались очереди `orders`, `orders.dead` от первой версии — безвредно.
+- Помощник замеров (k6 + max CPU из docker stats) был в scratchpad сессии; при повторе — так же.
 
 ## Решения
-- Заказ: 202 + `pending`, оплату делает consumer; публикация после коммита, страховка — переотправка
-  pending старше 5 минут.
-- Индексы применяет одноразовый сервис `db-migrate` (db/sql/indexes.sql), а не init — чтобы
-  в Лаб 7 был замер до/после.
-- Версии пакетов и образов закреплены; порты БД/админок — только на 127.0.0.1.
-- Edge кэширует только `/products*` и `/stats*` на 10 с; заказы не кэшируются.
-- Витрина `web/index.html` — один статический файл, отдаёт edge на `/shop/` (вне задания, для наглядности).
-  `/` оставлен JSON-ответом API: на нём проверка воркеров. edge монтирует конфиг файлом — после правки `docker compose restart edge`.
+- Заказ: 202 + `pending`, оплату делает consumer (prefetch 10 → ~50 заказов/с), публикация после коммита.
+- Витрина — edge/static (index.html + style.css), отдаётся edge на `/`; дашборд Grafana — JSON, uid `shop`.
+- Версии образов и пакетов закреплены.
 
-## Не сделано
-- Автоматический failover primary PostgreSQL (Patroni) — вне плана практикума.
-- PgBouncer и edge — по одному экземпляру (единые точки отказа), отмечено в ответах.
+## Не сделано / устарело
+- docs/report/*.docx и docs/img — с первой версии (числа и имена старые). Пересобрать:
+  `docs/report/spec_labN.json` → `python ~/.claude/skills/lab-report/scripts/build_report.py spec out.docx`.
+- Failover primary (Patroni), по одному экземпляру PgBouncer/lb/edge/RabbitMQ — вне методички.

@@ -1,0 +1,70 @@
+=== План: список товаров категории ===
+                                                                     QUERY PLAN                                                                     
+----------------------------------------------------------------------------------------------------------------------------------------------------
+ Limit  (cost=0.42..15.37 rows=20 width=68) (actual time=0.037..0.161 rows=20 loops=1)
+   Buffers: shared hit=24
+   ->  Index Scan using idx_products_category_price on products  (cost=0.42..3054.78 rows=4087 width=68) (actual time=0.036..0.155 rows=20 loops=1)
+         Index Cond: (category_id = 7)
+         Buffers: shared hit=24
+ Planning:
+   Buffers: shared hit=165
+ Planning Time: 1.080 ms
+ Execution Time: 0.191 ms
+(9 rows)
+
+=== План: поиск по подстроке ===
+                                                                 QUERY PLAN                                                                 
+--------------------------------------------------------------------------------------------------------------------------------------------
+ Limit  (cost=16.07..32.84 rows=20 width=64) (actual time=0.448..0.593 rows=20 loops=1)
+   Buffers: shared hit=23 read=1
+   ->  Bitmap Heap Scan on products  (cost=16.07..1709.72 rows=2020 width=64) (actual time=0.447..0.591 rows=20 loops=1)
+         Recheck Cond: (name ~~* '%a3f%'::text)
+         Heap Blocks: exact=19
+         Buffers: shared hit=23 read=1
+         ->  Bitmap Index Scan on idx_products_name_trgm  (cost=0.00..15.57 rows=2020 width=0) (actual time=0.336..0.336 rows=1517 loops=1)
+               Index Cond: (name ~~* '%a3f%'::text)
+               Buffers: shared hit=4 read=1
+ Planning:
+   Buffers: shared hit=10
+ Planning Time: 0.558 ms
+ Execution Time: 0.750 ms
+(13 rows)
+
+=== План: топ продаж ===
+                                                                           QUERY PLAN                                                                           
+----------------------------------------------------------------------------------------------------------------------------------------------------------------
+ Limit  (cost=2236.42..2236.44 rows=10 width=16) (actual time=23.808..23.810 rows=10 loops=1)
+   Buffers: shared hit=198 read=1
+   ->  Sort  (cost=2236.42..2325.85 rows=35775 width=16) (actual time=23.806..23.808 rows=10 loops=1)
+         Sort Key: (sum(quantity)) DESC
+         Sort Method: top-N heapsort  Memory: 25kB
+         Buffers: shared hit=198 read=1
+         ->  HashAggregate  (cost=1105.58..1463.33 rows=35775 width=16) (actual time=16.165..21.159 rows=35232 loops=1)
+               Group Key: product_id
+               Batches: 1  Memory Usage: 3857kB
+               Buffers: shared hit=195 read=1
+               ->  Index Only Scan using idx_orders_created_at on orders  (cost=0.43..908.39 rows=39438 width=12) (actual time=0.067..4.869 rows=38763 loops=1)
+                     Index Cond: (created_at > (now() - '7 days'::interval))
+                     Heap Fetches: 7
+                     Buffers: shared hit=195 read=1
+ Planning:
+   Buffers: shared hit=114
+ Planning Time: 0.656 ms
+ Execution Time: 24.926 ms
+(18 rows)
+
+=== Топ-10 запросов по суммарному времени ===
+ calls | total_ms | avg_ms |                                      query                                       
+-------+----------+--------+----------------------------------------------------------------------------------
+  2585 |   3528.7 |   1.37 | SELECT id, name, price, stock FROM products WHERE category_id = $1 ORDER BY pric
+  2543 |   1662.5 |   0.65 | SELECT id, name, price FROM products WHERE name ILIKE $1 LIMIT $2
+  5128 |     27.1 |   0.01 | RESET ALL
+     1 |     25.7 |  25.74 | EXPLAIN (ANALYZE, BUFFERS) SELECT product_id, sum(quantity) AS sold FROM orders 
+     1 |     23.8 |  23.81 | EXPLAIN (ANALYZE, BUFFERS) SELECT product_id, sum(quantity) AS sold FROM orders 
+  5128 |     15.8 |   0.00 | SELECT pg_advisory_unlock_all()
+  5128 |      2.6 |   0.00 | CLOSE ALL
+  5128 |      1.6 |   0.00 | UNLISTEN *
+     1 |      1.4 |   1.39 | EXPLAIN (ANALYZE, BUFFERS) SELECT id, name, price, stock FROM products WHERE cat
+     1 |      1.4 |   1.38 | EXPLAIN (ANALYZE, BUFFERS) SELECT id, name, price FROM products WHERE name ILIKE
+(10 rows)
+

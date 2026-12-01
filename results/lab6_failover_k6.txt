@@ -1,60 +1,78 @@
-Опыт с отказом: через 20 с docker compose stop postgres-r1, через 20 с start. Чтение переключается на r2/primary.
+ Container shop-k6-run-ce7905425a3a Creating 
+ Container shop-k6-run-ce7905425a3a Created 
+
 
   █ THRESHOLDS 
 
     http_req_duration
-    ✓ 'p(95)<500' p(95)=12.49ms
+    ✓ 'p(95)<500' p(95)=4.17ms
 
       {name:list}
-      ✓ 'p(95)<10000' p(95)=7.48ms
+      ✓ 'p(95)<10000' p(95)=875.38µs
 
       {name:order}
-      ✓ 'p(95)<10000' p(95)=24.62ms
+      ✓ 'p(95)<10000' p(95)=50.72ms
 
       {name:product}
-      ✓ 'p(95)<10000' p(95)=5.48ms
+      ✓ 'p(95)<10000' p(95)=3.88ms
 
       {name:search}
-      ✓ 'p(95)<10000' p(95)=12.37ms
+      ✓ 'p(95)<10000' p(95)=2.88ms
 
       {name:top}
-      ✓ 'p(95)<10000' p(95)=4.05ms
+      ✓ 'p(95)<10000' p(95)=924.62µs
 
     http_req_failed
-    ✓ 'rate<0.01' rate=0.00%
+    ✗ 'rate<0.01' rate=8.79%
 
 
   █ TOTAL RESULTS 
 
-    checks_total.......: 19569   279.433438/s
-    checks_succeeded...: 100.00% 19569 out of 19569
-    checks_failed......: 0.00%   0 out of 19569
+    checks_total.......: 20082  286.687055/s
+    checks_succeeded...: 91.20% 18315 out of 20082
+    checks_failed......: 8.79%  1767 out of 20082
 
-    ✓ ответ получен
+    ✗ ответ получен
+      ↳  91% — ✓ 18315 / ✗ 1767
 
     HTTP
-    http_req_duration..............: avg=7.05ms   min=1.02ms   med=2.59ms   max=2.09s    p(90)=6.52ms   p(95)=12.49ms 
-      { expected_response:true }...: avg=7.05ms   min=1.02ms   med=2.59ms   max=2.09s    p(90)=6.52ms   p(95)=12.49ms 
-      { name:list }................: avg=3.93ms   min=1.27ms   med=2.49ms   max=2.04s    p(90)=4.27ms   p(95)=7.48ms  
-      { name:order }...............: avg=15.67ms  min=9.23ms   med=13.86ms  max=145.94ms p(90)=21.2ms   p(95)=24.62ms 
-      { name:product }.............: avg=6.2ms    min=1.02ms   med=2.55ms   max=2.02s    p(90)=4.49ms   p(95)=5.48ms  
-      { name:search }..............: avg=25.45ms  min=1.31ms   med=5.87ms   max=2.01s    p(90)=9.28ms   p(95)=12.37ms 
-      { name:top }.................: avg=5.25ms   min=1.11ms   med=2.09ms   max=2.09s    p(90)=3.33ms   p(95)=4.05ms  
-    http_req_failed................: 0.00%  0 out of 19569
-    http_reqs......................: 19569  279.433438/s
+    http_req_duration..............: avg=4.47ms   min=144.57µs med=367.63µs max=29.9s    p(90)=1.78ms   p(95)=4.17ms  
+      { expected_response:true }...: avg=4.58ms   min=144.57µs med=351.22µs max=29.9s    p(90)=1.67ms   p(95)=4.27ms  
+      { name:list }................: avg=1.14ms   min=148.87µs med=332.59µs max=515.19ms p(90)=678.28µs p(95)=875.38µs
+      { name:order }...............: avg=23.28ms  min=342.24µs med=2.37ms   max=1.19s    p(90)=22.11ms  p(95)=50.72ms 
+      { name:product }.............: avg=4.75ms   min=152.12µs med=371.83µs max=29.9s    p(90)=3.16ms   p(95)=3.88ms  
+      { name:search }..............: avg=2.47ms   min=158.91µs med=530.99µs max=558.94ms p(90)=1.36ms   p(95)=2.88ms  
+      { name:top }.................: avg=1.55ms   min=144.57µs med=330.61µs max=448.5ms  p(90)=676.64µs p(95)=924.62µs
+    http_req_failed................: 8.79%  1767 out of 20082
+    http_reqs......................: 20082  286.687055/s
 
     EXECUTION
-    iteration_duration.............: avg=107.78ms min=101.18ms med=103.33ms max=2.19s    p(90)=107.41ms p(95)=113.43ms
-    iterations.....................: 19569  279.433438/s
-    vus............................: 1      min=1          max=49
-    vus_max........................: 50     min=50         max=50
+    iteration_duration.............: avg=105.06ms min=100.25ms med=101.07ms max=30s      p(90)=102.2ms  p(95)=104.98ms
+    iterations.....................: 20082  286.687055/s
+    vus............................: 1      min=1             max=49
+    vus_max........................: 50     min=50            max=50
 
     NETWORK
-    data_received..................: 18 MB  256 kB/s
-    data_sent......................: 1.6 MB 22 kB/s
+    data_received..................: 19 MB  268 kB/s
+    data_sent......................: 1.6 MB 23 kB/s
 
 
 
+time="2026-12-01T07:06:11Z" level=error msg="thresholds on metrics 'http_req_failed' have been crossed"
 
-running (1m10.0s), 00/50 VUs, 19569 complete and 0 interrupted iterations
-default ✓ [ 100% ] 00/50 VUs  1m10s
+
+=== docker stats: максимум CPU % за тест (100% = 1 ядро) ===
+shop-rabbitmq-1               186.7
+shop-app3-1                    29.0
+shop-k6-run-ce7905425a3a       22.2
+shop-app1-1                    21.2
+shop-edge-1                    15.6
+shop-app2-1                    11.8
+shop-pg-primary-1               8.7
+shop-pg-replica1-1              8.5
+shop-pgbouncer-1                8.1
+shop-pg-replica2-1              7.0
+shop-consumer-1                 6.6
+shop-lb-1                       6.1
+[12:05:19] stop pg-replica2
+[12:05:43] start pg-replica2

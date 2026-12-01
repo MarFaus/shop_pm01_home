@@ -1,0 +1,86 @@
+=== План: список товаров категории ===
+                                                              QUERY PLAN                                                               
+---------------------------------------------------------------------------------------------------------------------------------------
+ Limit  (cost=6050.93..6053.26 rows=20 width=68) (actual time=7.638..10.093 rows=20 loops=1)
+   Buffers: shared hit=4036
+   ->  Gather Merge  (cost=6050.93..6447.62 rows=3400 width=68) (actual time=7.636..10.090 rows=20 loops=1)
+         Workers Planned: 2
+         Workers Launched: 2
+         Buffers: shared hit=4036
+         ->  Sort  (cost=5050.90..5055.15 rows=1700 width=68) (actual time=5.072..5.074 rows=15 loops=3)
+               Sort Key: price DESC
+               Sort Method: top-N heapsort  Memory: 30kB
+               Buffers: shared hit=4036
+               Worker 0:  Sort Method: top-N heapsort  Memory: 29kB
+               Worker 1:  Sort Method: top-N heapsort  Memory: 29kB
+               ->  Parallel Seq Scan on products  (cost=0.00..5005.67 rows=1700 width=68) (actual time=0.010..4.642 rows=1333 loops=3)
+                     Filter: (category_id = 7)
+                     Rows Removed by Filter: 65333
+                     Buffers: shared hit=3964
+ Planning:
+   Buffers: shared hit=118
+ Planning Time: 0.795 ms
+ Execution Time: 10.156 ms
+(20 rows)
+
+=== План: поиск по подстроке ===
+                                                   QUERY PLAN                                                   
+----------------------------------------------------------------------------------------------------------------
+ Limit  (cost=0.00..64.00 rows=20 width=64) (actual time=0.197..1.298 rows=20 loops=1)
+   Buffers: shared hit=45
+   ->  Seq Scan on products  (cost=0.00..6464.00 rows=2020 width=64) (actual time=0.196..1.295 rows=20 loops=1)
+         Filter: (name ~~* '%a3f%'::text)
+         Rows Removed by Filter: 2171
+         Buffers: shared hit=45
+ Planning Time: 0.108 ms
+ Execution Time: 1.309 ms
+(8 rows)
+
+=== План: топ продаж ===
+                                                                     QUERY PLAN                                                                     
+----------------------------------------------------------------------------------------------------------------------------------------------------
+ Limit  (cost=14555.99..14556.01 rows=10 width=16) (actual time=49.931..50.057 rows=10 loops=1)
+   Buffers: shared hit=100 read=5058
+   ->  Sort  (cost=14555.99..14644.27 rows=35313 width=16) (actual time=49.930..50.055 rows=10 loops=1)
+         Sort Key: (sum(quantity)) DESC
+         Sort Method: top-N heapsort  Memory: 25kB
+         Buffers: shared hit=100 read=5058
+         ->  Finalize HashAggregate  (cost=13439.76..13792.89 rows=35313 width=16) (actual time=43.581..47.536 rows=35234 loops=1)
+               Group Key: product_id
+               Batches: 1  Memory Usage: 3857kB
+               Buffers: shared hit=97 read=5058
+               ->  Gather  (cost=9881.70..13278.03 rows=32346 width=16) (actual time=31.700..35.548 rows=37528 loops=1)
+                     Workers Planned: 2
+                     Workers Launched: 2
+                     Buffers: shared hit=97 read=5058
+                     ->  Partial HashAggregate  (cost=8881.70..9043.43 rows=16173 width=16) (actual time=28.603..30.449 rows=12509 loops=3)
+                           Group Key: product_id
+                           Batches: 1  Memory Usage: 1809kB
+                           Buffers: shared hit=97 read=5058
+                           Worker 0:  Batches: 1  Memory Usage: 1809kB
+                           Worker 1:  Batches: 1  Memory Usage: 1553kB
+                           ->  Parallel Seq Scan on orders  (cost=0.00..8800.83 rows=16173 width=12) (actual time=0.033..24.986 rows=12922 loops=3)
+                                 Filter: (created_at > (now() - '7 days'::interval))
+                                 Rows Removed by Filter: 153746
+                                 Buffers: shared hit=97 read=5058
+ Planning:
+   Buffers: shared hit=48
+ Planning Time: 0.281 ms
+ Execution Time: 51.742 ms
+(28 rows)
+
+=== Топ-10 запросов по суммарному времени ===
+ calls | total_ms | avg_ms |                                      query                                       
+-------+----------+--------+----------------------------------------------------------------------------------
+  2265 |  35787.6 |  15.80 | SELECT id, name, price, stock FROM products WHERE category_id = $1 ORDER BY pric
+  2297 |   9068.0 |   3.95 | SELECT id, name, price FROM products WHERE name ILIKE $1 LIMIT $2
+     1 |     52.2 |  52.17 | EXPLAIN (ANALYZE, BUFFERS) SELECT product_id, sum(quantity) AS sold FROM orders 
+     1 |     50.1 |  50.06 | EXPLAIN (ANALYZE, BUFFERS) SELECT product_id, sum(quantity) AS sold FROM orders 
+  4562 |     27.1 |   0.01 | RESET ALL
+  4562 |     20.5 |   0.00 | SELECT pg_advisory_unlock_all()
+     1 |     11.1 |  11.06 | EXPLAIN (ANALYZE, BUFFERS) SELECT id, name, price, stock FROM products WHERE cat
+     1 |     10.1 |  10.10 | EXPLAIN (ANALYZE, BUFFERS) SELECT id, name, price, stock FROM products WHERE cat
+     1 |      5.6 |   5.61 | SELECT pg_stat_statements_reset()
+  4562 |      3.3 |   0.00 | CLOSE ALL
+(10 rows)
+
