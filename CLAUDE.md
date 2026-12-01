@@ -38,6 +38,9 @@
 - Версии образов и пакетов закреплены.
 
 ## Не сделано / устарело
-- docs/report/*.docx и docs/img — с первой версии (числа и имена старые). Пересобрать:
-  `docs/report/spec_labN.json` → `python ~/.claude/skills/lab-report/scripts/build_report.py spec out.docx`.
+- Отчёты docs/report пересобраны 01.12 под итоговый стенд (без титула, как раньше): код из репо, k6 лаб 1–6 —
+  с первой версии. Сборка: `python ~/.claude/skills/lab-report/scripts/build_report.py spec_labN.json out.docx`.
+  Генератор спеков/схем был в scratchpad сессии — при правке кода менять spec_labN.json вручную.
+- docs/img (картинки README) — ещё с первой версии; свежие снимки лежат в docs/report/shots.
+- Grafana: форма входа в Playwright не срабатывает — снимать через заголовок Basic auth.
 - Failover primary (Patroni), по одному экземпляру PgBouncer/lb/edge/RabbitMQ — вне методички.
