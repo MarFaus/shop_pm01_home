@@ -34,7 +34,7 @@ REST API на FastAPI с базой на 200 000 товаров и 500 000 за�
 
 ![Дашборд Grafana во время нагрузочного теста](docs/img/grafana-app.png)
 
-<sub>Дашборд Grafana во время теста: основная нагрузка (20:21–20:22), потом всплеск заказов 300/с. Edge-кэш принимает больше половины запросов, а CPU воркеров не доходит до лимита в 0,5 ядра.</sub>
+<sub>Дашборд Grafana (01.12): сначала `load.js` (~12:40), затем всплеск заказов `orders.js` — очередь RabbitMQ растёт до ~11 тыс. и разбирается со скоростью ~50/с. Ошибок 5xx нет.</sub>
 
 ## 📑 Содержание
 
@@ -127,7 +127,7 @@ docker compose exec pg-primary psql -U shop -d shop -f /sql/indexes.sql
 Внизу — **журнал запросов**: на каждый запрос страницы видно, ответил ли edge-кэш, какой воркер
 обработал запрос и было ли попадание в Redis. Это наглядная демонстрация лаб 2, 3, 5 и 8.
 
-<img src="docs/img/shop.png" alt="Витрина: категория, карточка товара, оплаченный заказ и журнал запросов" width="100%">
+<img src="docs/img/shop.png" alt="Витрина: хиты недели, 50 категорий и журнал запросов" width="100%">
 
 Файлы — [`edge/static/index.html`](edge/static/index.html) и `style.css`, отдаёт их edge-nginx (`X-Cache-Status: EDGE-STATIC`).
 Нагрузочный тест витрину не трогает.
@@ -307,9 +307,9 @@ redis-3 master 10923-16383
 - `UPDATE ... WHERE status = 'pending'` — повторное сообщение ничего не испортит (идемпотентность);
 - `prefetch = 10`, оплата 0,2 с → один consumer разбирает ~50 заказов/с.
 
-![Очередь orders в RabbitMQ во время всплеска 300 заказов/с](docs/img/rabbitmq-queue.png)
+![Очередь orders.process в RabbitMQ после всплеска заказов](docs/img/rabbitmq-queue.png)
 
-<sub>Скриншот с первой версии (prefetch 50). На итоговом стенде `orders.js` даёт 254 заказа/с при p95 103 мс; очередь копит разницу и разбирается со скоростью ~50/с.</sub>
+<sub>После `orders.js` (254 заказа/с, p95 103 мс): в работе 10 сообщений (Unacked = prefetch), consumer подтверждает ~48/с, остальное ждёт в очереди.</sub>
 
 **Результат:** p95 заказа **упал с 210 до 25 мс**, общий p95 — с 205 до 11 мс.
 
@@ -353,9 +353,9 @@ $ curl -s localhost:8080/admin/replication
 
 **`pg_stat_statements`:** средний список 15,8 → 1,37 мс, поиск 3,95 → 0,65 мс.
 
-![Дашборд PostgreSQL](docs/img/grafana-postgres.png)
+![Соединения PostgreSQL в Grafana](docs/img/grafana-postgres.png)
 
-<sub>Скриншот с первой версии проекта.</sub>
+<sub>Соединения с PostgreSQL по состояниям во время нагрузки: благодаря PgBouncer их не больше ~15.</sub>
 
 </details>
 
@@ -369,9 +369,9 @@ $ curl -s localhost:8080/admin/replication
 
 **Мониторинг:** приложение отдаёт `/metrics` (`app_requests_total`, гистограмма `app_request_duration_seconds` по шаблонам маршрутов, `app_cache_total`). Экспортеры отдают метрики PostgreSQL, Redis Cluster и nginx (`stub_status` у lb), у RabbitMQ встроенный плагин. Prometheus опрашивает 7 целей; дашборд Grafana (6 панелей методички + 5xx) подгружается из `monitoring/grafana/dashboards/shop.json`.
 
-![Цели Prometheus](docs/img/prometheus-targets.png)
+![Цели Prometheus: все 7 в состоянии UP](docs/img/prometheus-targets.png)
 
-![Кэш и очередь](docs/img/grafana-cache-queue.png)
+![Доля попаданий в кэш Redis и очередь RabbitMQ](docs/img/grafana-cache-queue.png)
 
 **Результат:** 294,8 RPS, p95 **7,1 мс**, 0 ошибок; CPU воркеров ~13% (в лаб 7 было ~32%).
 
